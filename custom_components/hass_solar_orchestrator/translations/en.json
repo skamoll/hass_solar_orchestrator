@@ -88,12 +88,24 @@
           "import_shed_threshold_w": "EV safety reduction grid import threshold (W)",
           "pool_season_enabled": "Enable pool season limit",
           "pool_season_start": "Pool season start (MM-DD)",
-          "pool_season_end": "Pool season end (MM-DD)"
+          "pool_season_end": "Pool season end (MM-DD)",
+          "ev_grid_assist_enabled": "Enable EV grid assist (Apoyo de red)",
+          "ev_grid_assist_max_fraction": "Max grid assist fraction of EV minimum power (0–0.5)",
+          "ev_grid_assist_tau_seconds": "EV surplus EWMA time constant (seconds)",
+          "ev_grid_assist_stop_after_seconds": "Stop EV assist after low average (seconds)",
+          "ev_grid_assist_session_wh": "EV grid assist session energy limit (Wh, 0 = unlimited)",
+          "ev_grid_assist_block_p1": "Block EV grid assist during P1 peak tariff",
+          "ev_grid_assist_max_price_eur": "Max tariff price for EV grid assist (EUR/kWh, 0 = no limit)",
+          "ev_grid_assist_falling_w_per_min": "Falling solar trend threshold (W/min, 0 = off)",
+          "ev_grid_assist_sunset_guard_minutes": "Sunset guard window before sunset (minutes)",
+          "ev_grid_assist_max_starts_per_hour": "Max EV starts per hour before raising start margin"
         }
       }
     },
     "error": {
-      "invalid_month_day": "Use MM-DD format with a valid calendar date (e.g. 05-01)."
+      "invalid_month_day": "Use MM-DD format with a valid calendar date (e.g. 05-01).",
+      "invalid_number": "Enter a valid number.",
+      "out_of_range": "Value is outside the allowed range."
     }
   },
   "issues": {
@@ -108,6 +120,9 @@
       "usable_surplus": { "name": "Usable solar surplus" },
       "ev_budget": { "name": "EV power budget" },
       "recommended_ev_amps": { "name": "Recommended EV current" },
+      "ev_grid_assist_power": { "name": "EV grid assist power" },
+      "ev_grid_assist_energy_today": { "name": "EV grid assist energy today" },
+      "ev_solar_fraction_today": { "name": "EV solar charge fraction today" },
       "pool_minutes_today": { "name": "Pool runtime today" },
       "telemetry_source": { "name": "Telemetry source" },
       "traffic_light": { "name": "Traffic light status" },

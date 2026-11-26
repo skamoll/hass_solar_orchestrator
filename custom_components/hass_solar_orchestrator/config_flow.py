@@ -36,6 +36,16 @@ from .const import (
     CONF_EV_CHARGING_ENTITY,
     CONF_EV_CONNECTED_ENTITY,
     CONF_EV_CURRENT_ENTITY,
+    CONF_EV_GRID_ASSIST_BLOCK_P1,
+    CONF_EV_GRID_ASSIST_ENABLED,
+    CONF_EV_GRID_ASSIST_FALLING_W_PER_MIN,
+    CONF_EV_GRID_ASSIST_MAX_FRACTION,
+    CONF_EV_GRID_ASSIST_MAX_PRICE_EUR,
+    CONF_EV_GRID_ASSIST_MAX_STARTS_PER_HOUR,
+    CONF_EV_GRID_ASSIST_SESSION_WH,
+    CONF_EV_GRID_ASSIST_STOP_AFTER_SECONDS,
+    CONF_EV_GRID_ASSIST_SUNSET_GUARD_MINUTES,
+    CONF_EV_GRID_ASSIST_TAU_SECONDS,
     CONF_EV_MAX_AMPS,
     CONF_EV_MIN_AMPS,
     CONF_EV_MIN_CURRENT_ENTITY,
@@ -69,6 +79,15 @@ from .const import (
     CONF_TARIFF_PRICE_ENTITY,
     CONF_WEATHER_ENTITY,
     DEFAULT_BATTERY_SLACK_W,
+    DEFAULT_EV_GRID_ASSIST_BLOCK_P1,
+    DEFAULT_EV_GRID_ASSIST_ENABLED,
+    DEFAULT_EV_GRID_ASSIST_FALLING_W_PER_MIN,
+    DEFAULT_EV_GRID_ASSIST_MAX_FRACTION,
+    DEFAULT_EV_GRID_ASSIST_MAX_STARTS_PER_HOUR,
+    DEFAULT_EV_GRID_ASSIST_SESSION_WH,
+    DEFAULT_EV_GRID_ASSIST_STOP_AFTER_SECONDS,
+    DEFAULT_EV_GRID_ASSIST_SUNSET_GUARD_MINUTES,
+    DEFAULT_EV_GRID_ASSIST_TAU_SECONDS,
     DEFAULT_EV_MAX_AMPS,
     DEFAULT_EV_MIN_AMPS,
     DEFAULT_EV_START_AMPS,
@@ -219,10 +238,37 @@ class SolarOrchestratorOptionsFlow(OptionsFlow):
                 val = user_input.get(key)
                 if not is_valid_month_day(val):
                     errors[key] = "invalid_month_day"
+            assist_bounds: tuple[tuple[str, float, float], ...] = (
+                (CONF_EV_GRID_ASSIST_MAX_FRACTION, 0.0, 0.5),
+                (CONF_EV_GRID_ASSIST_TAU_SECONDS, 60.0, 900.0),
+                (CONF_EV_GRID_ASSIST_STOP_AFTER_SECONDS, 30.0, 900.0),
+                (CONF_EV_GRID_ASSIST_SESSION_WH, 0.0, 50000.0),
+                (CONF_EV_GRID_ASSIST_FALLING_W_PER_MIN, 0.0, 500.0),
+                (CONF_EV_GRID_ASSIST_SUNSET_GUARD_MINUTES, 0.0, 180.0),
+                (CONF_EV_GRID_ASSIST_MAX_STARTS_PER_HOUR, 1.0, 10.0),
+            )
+            for key, low, high in assist_bounds:
+                if key in user_input:
+                    try:
+                        num = float(user_input[key])
+                    except (TypeError, ValueError):
+                        errors[key] = "invalid_number"
+                    else:
+                        if not low <= num <= high:
+                            errors[key] = "out_of_range"
+            max_price_raw = user_input.get(CONF_EV_GRID_ASSIST_MAX_PRICE_EUR)
+            if max_price_raw is not None:
+                try:
+                    if not 0.0 <= float(max_price_raw) <= 2.0:
+                        errors[CONF_EV_GRID_ASSIST_MAX_PRICE_EUR] = "out_of_range"
+                except (TypeError, ValueError):
+                    errors[CONF_EV_GRID_ASSIST_MAX_PRICE_EUR] = "invalid_number"
             if not errors:
                 cleaned = dict(user_input)
                 cleaned[CONF_POOL_SEASON_START] = str(cleaned[CONF_POOL_SEASON_START]).strip()
                 cleaned[CONF_POOL_SEASON_END] = str(cleaned[CONF_POOL_SEASON_END]).strip()
+                if cleaned.get(CONF_EV_GRID_ASSIST_MAX_PRICE_EUR) in (None, 0, 0.0):
+                    cleaned[CONF_EV_GRID_ASSIST_MAX_PRICE_EUR] = None
                 return self.async_create_entry(
                     title="", data={**self.config_entry.options, **cleaned}
                 )
@@ -299,6 +345,130 @@ class SolarOrchestratorOptionsFlow(OptionsFlow):
                     CONF_POOL_SEASON_END,
                     default=str(src.get(CONF_POOL_SEASON_END, DEFAULT_POOL_SEASON_END)),
                 ): TextSelector(TextSelectorConfig(type=TextSelectorType.TEXT)),
+                vol.Required(
+                    CONF_EV_GRID_ASSIST_ENABLED,
+                    default=bool(
+                        src.get(CONF_EV_GRID_ASSIST_ENABLED, DEFAULT_EV_GRID_ASSIST_ENABLED)
+                    ),
+                ): BooleanSelector(),
+                vol.Required(
+                    CONF_EV_GRID_ASSIST_MAX_FRACTION,
+                    default=float(
+                        src.get(
+                            CONF_EV_GRID_ASSIST_MAX_FRACTION, DEFAULT_EV_GRID_ASSIST_MAX_FRACTION
+                        )
+                    ),
+                ): NumberSelector(
+                    NumberSelectorConfig(min=0.0, max=0.5, step=0.05, mode=NumberSelectorMode.BOX)
+                ),
+                vol.Required(
+                    CONF_EV_GRID_ASSIST_TAU_SECONDS,
+                    default=int(
+                        src.get(CONF_EV_GRID_ASSIST_TAU_SECONDS, DEFAULT_EV_GRID_ASSIST_TAU_SECONDS)
+                    ),
+                ): NumberSelector(
+                    NumberSelectorConfig(
+                        min=60,
+                        max=900,
+                        step=30,
+                        mode=NumberSelectorMode.BOX,
+                        unit_of_measurement="s",
+                    )
+                ),
+                vol.Required(
+                    CONF_EV_GRID_ASSIST_STOP_AFTER_SECONDS,
+                    default=int(
+                        src.get(
+                            CONF_EV_GRID_ASSIST_STOP_AFTER_SECONDS,
+                            DEFAULT_EV_GRID_ASSIST_STOP_AFTER_SECONDS,
+                        )
+                    ),
+                ): NumberSelector(
+                    NumberSelectorConfig(
+                        min=30,
+                        max=900,
+                        step=30,
+                        mode=NumberSelectorMode.BOX,
+                        unit_of_measurement="s",
+                    )
+                ),
+                vol.Required(
+                    CONF_EV_GRID_ASSIST_SESSION_WH,
+                    default=float(
+                        src.get(CONF_EV_GRID_ASSIST_SESSION_WH, DEFAULT_EV_GRID_ASSIST_SESSION_WH)
+                    ),
+                ): NumberSelector(
+                    NumberSelectorConfig(
+                        min=0,
+                        max=50000,
+                        step=100,
+                        mode=NumberSelectorMode.BOX,
+                        unit_of_measurement="Wh",
+                    )
+                ),
+                vol.Required(
+                    CONF_EV_GRID_ASSIST_BLOCK_P1,
+                    default=bool(
+                        src.get(CONF_EV_GRID_ASSIST_BLOCK_P1, DEFAULT_EV_GRID_ASSIST_BLOCK_P1)
+                    ),
+                ): BooleanSelector(),
+                vol.Optional(
+                    CONF_EV_GRID_ASSIST_MAX_PRICE_EUR,
+                    default=float(src.get(CONF_EV_GRID_ASSIST_MAX_PRICE_EUR) or 0.0),
+                ): NumberSelector(
+                    NumberSelectorConfig(
+                        min=0.0,
+                        max=2.0,
+                        step=0.01,
+                        mode=NumberSelectorMode.BOX,
+                        unit_of_measurement="EUR/kWh",
+                    )
+                ),
+                vol.Required(
+                    CONF_EV_GRID_ASSIST_FALLING_W_PER_MIN,
+                    default=float(
+                        src.get(
+                            CONF_EV_GRID_ASSIST_FALLING_W_PER_MIN,
+                            DEFAULT_EV_GRID_ASSIST_FALLING_W_PER_MIN,
+                        )
+                    ),
+                ): NumberSelector(
+                    NumberSelectorConfig(
+                        min=10,
+                        max=500,
+                        step=10,
+                        mode=NumberSelectorMode.BOX,
+                        unit_of_measurement="W/min",
+                    )
+                ),
+                vol.Required(
+                    CONF_EV_GRID_ASSIST_SUNSET_GUARD_MINUTES,
+                    default=int(
+                        src.get(
+                            CONF_EV_GRID_ASSIST_SUNSET_GUARD_MINUTES,
+                            DEFAULT_EV_GRID_ASSIST_SUNSET_GUARD_MINUTES,
+                        )
+                    ),
+                ): NumberSelector(
+                    NumberSelectorConfig(
+                        min=0,
+                        max=180,
+                        step=5,
+                        mode=NumberSelectorMode.BOX,
+                        unit_of_measurement="min",
+                    )
+                ),
+                vol.Required(
+                    CONF_EV_GRID_ASSIST_MAX_STARTS_PER_HOUR,
+                    default=int(
+                        src.get(
+                            CONF_EV_GRID_ASSIST_MAX_STARTS_PER_HOUR,
+                            DEFAULT_EV_GRID_ASSIST_MAX_STARTS_PER_HOUR,
+                        )
+                    ),
+                ): NumberSelector(
+                    NumberSelectorConfig(min=1, max=10, step=1, mode=NumberSelectorMode.BOX)
+                ),
             }
         )
         return self.async_show_form(step_id="init", data_schema=schema, errors=errors)

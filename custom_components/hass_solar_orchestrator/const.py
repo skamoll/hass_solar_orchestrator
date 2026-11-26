@@ -61,6 +61,16 @@ CONF_CONTRACTED_POWER_W = "contracted_power_w"
 CONF_ICP_MARGIN_W = "icp_margin_w"
 CONF_BOOT_GRACE_SECONDS = "boot_grace_seconds"
 CONF_SETTLING_LOCK_SECONDS = "settling_lock_seconds"
+CONF_EV_GRID_ASSIST_ENABLED = "ev_grid_assist_enabled"
+CONF_EV_GRID_ASSIST_MAX_FRACTION = "ev_grid_assist_max_fraction"
+CONF_EV_GRID_ASSIST_TAU_SECONDS = "ev_grid_assist_tau_seconds"
+CONF_EV_GRID_ASSIST_STOP_AFTER_SECONDS = "ev_grid_assist_stop_after_seconds"
+CONF_EV_GRID_ASSIST_SESSION_WH = "ev_grid_assist_session_wh"
+CONF_EV_GRID_ASSIST_BLOCK_P1 = "ev_grid_assist_block_p1"
+CONF_EV_GRID_ASSIST_MAX_PRICE_EUR = "ev_grid_assist_max_price_eur"
+CONF_EV_GRID_ASSIST_FALLING_W_PER_MIN = "ev_grid_assist_falling_w_per_min"
+CONF_EV_GRID_ASSIST_SUNSET_GUARD_MINUTES = "ev_grid_assist_sunset_guard_minutes"
+CONF_EV_GRID_ASSIST_MAX_STARTS_PER_HOUR = "ev_grid_assist_max_starts_per_hour"
 
 DEFAULT_EVAL_INTERVAL_SECONDS = 10
 DEFAULT_STALE_TIMEOUT_SECONDS = 30
@@ -75,6 +85,19 @@ DEFAULT_STEP_UP_HOLD_SECONDS = 30
 DEFAULT_SETTLE_SECONDS = 10
 DEFAULT_EV_MIN_RUN_SECONDS = 180
 DEFAULT_EV_MIN_STOP_SECONDS = 180
+DEFAULT_EV_GRID_ASSIST_ENABLED = False
+DEFAULT_EV_GRID_ASSIST_MAX_FRACTION = 0.30
+DEFAULT_EV_GRID_ASSIST_TAU_SECONDS = 300
+DEFAULT_EV_GRID_ASSIST_STOP_AFTER_SECONDS = 180
+DEFAULT_EV_GRID_ASSIST_SESSION_WH = 0.0
+DEFAULT_EV_GRID_ASSIST_BLOCK_P1 = True
+# 0 = off. A short-window trend cannot tell a passing cloud from dusk, so a default
+# threshold would block assist exactly during clouds; dusk is covered by the sunset
+# guard and the sustained-low-average stop.
+DEFAULT_EV_GRID_ASSIST_FALLING_W_PER_MIN = 0.0
+DEFAULT_EV_GRID_ASSIST_SUNSET_GUARD_MINUTES = 45
+DEFAULT_EV_GRID_ASSIST_MAX_STARTS_PER_HOUR = 3
+EV_GRID_ASSIST_NOISE_TOLERANCE_W = 100.0
 DEFAULT_HEATER_TARGET_TEMP = 45.0
 DEFAULT_HEATER_NOMINAL_W = 1054.0
 DEFAULT_HEATER_START_EXPORT_W = 1150.0

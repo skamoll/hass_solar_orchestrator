@@ -290,6 +290,8 @@ class SolarOrchestratorPanel extends HTMLElement {
         .flow-line.rev { animation-direction: reverse; }
         @keyframes flowdash { to { stroke-dashoffset: -24; } }
         @media (prefers-reduced-motion: reduce) { .flow-line { animation: none; stroke-dasharray: none; } }
+        .flow-lbl { font-size: 9.5px; font-weight: 700; fill: var(--primary-text-color, #fff); paint-order: stroke; stroke: var(--card-background-color, #1c1c1c); stroke-width: 3.5px; stroke-linejoin: round; }
+        .flow-lbl.idle { fill: var(--secondary-text-color, #9e9e9e); font-weight: 500; }
         .flow-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: 10px; }
         .node { padding: 10px; border-radius: 10px; background: rgba(128,128,128,0.08); border: 1px solid var(--divider-color, #333); }
         .node .val { font-size: 18px; font-weight: 700; margin: 3px 0; }
@@ -392,6 +394,11 @@ class SolarOrchestratorPanel extends HTMLElement {
               <path id="svg-l-grid" class="flow-line idle" d="M230,82 L337,82"/>
               <path id="svg-l-ev" class="flow-line idle" d="M196,98 L140,121"/>
               <path id="svg-l-heater" class="flow-line idle" d="M224,98 L280,121"/>
+              <text id="svg-t-solar" class="flow-lbl idle" x="218" y="55" text-anchor="start">—</text>
+              <text id="svg-t-bat" class="flow-lbl idle" x="136" y="75" text-anchor="middle">—</text>
+              <text id="svg-t-grid" class="flow-lbl idle" x="284" y="75" text-anchor="middle">—</text>
+              <text id="svg-t-ev" class="flow-lbl idle" x="156" y="106" text-anchor="end">—</text>
+              <text id="svg-t-heater" class="flow-lbl idle" x="264" y="106" text-anchor="start">—</text>
             </svg>
             <div class="flow-grid">
               <div class="node"><div class="muted">☀️ Solar</div><div class="val" id="val-solar">—</div><div class="muted" id="fr-solar">—</div></div>
@@ -421,6 +428,7 @@ class SolarOrchestratorPanel extends HTMLElement {
               <span class="pill" id="badge-ev-mode">observing</span>
             </div>
             <div class="muted" id="val-ev-reason" style="margin:6px 0">—</div>
+            <div class="muted" id="val-ev-assist" style="margin:4px 0;font-size:12px">—</div>
             <div class="row" style="margin-top:8px">
               <button class="btn primary" id="btn-ev-boost">⚡ Cargar ahora (1h)</button>
               <button class="btn" id="btn-ev-auto">↺ Automático</button>
@@ -945,15 +953,32 @@ class SolarOrchestratorPanel extends HTMLElement {
     const batDir = s.battery_w === null || s.battery_w === undefined ? "—" : s.battery_w < -20 ? `Carga ${this._fmtW(-s.battery_w)}` : s.battery_w > 20 ? `Descarga ${this._fmtW(s.battery_w)}` : "Reposo";
     setTxt("val-bat", batDir);
 
-    q("svg-l-solar").classList.toggle("idle", !(s.solar_w > 50));
-    q("svg-l-bat").classList.toggle("idle", !(Math.abs(s.battery_w || 0) > 50));
-    // Path runs Bat→Casa (discharge, battery_w > 0); charging (battery_w < 0) flows Casa→Bat.
-    q("svg-l-bat").classList.toggle("rev", (s.battery_w || 0) < 0);
-    q("svg-l-grid").classList.toggle("idle", !(Math.abs(s.grid_w || 0) > 50));
-    // Path runs Casa→Red (export, grid_w < 0); importing (grid_w > 0) flows Red→Casa.
-    q("svg-l-grid").classList.toggle("rev", (s.grid_w || 0) > 0);
-    q("svg-l-ev").classList.toggle("idle", !(s.ev_power_w > 50));
-    q("svg-l-heater").classList.toggle("idle", !(s.heater_power_w > 50));
+    const setFlow = (lineId, lblId, w, text, rev = false) => {
+      const line = q(lineId);
+      const lbl = q(lblId);
+      const mag = Math.abs(w || 0);
+      const idle = !(mag > 50);
+      if (line) {
+        line.classList.toggle("idle", idle);
+        line.classList.toggle("rev", Boolean(rev));
+        line.style.strokeWidth = idle ? "2" : String(Math.min(5.5, 2 + mag / 1200).toFixed(1));
+        line.style.animationDuration = idle ? "" : `${Math.max(0.35, Math.min(2.8, 2.8 / (1 + mag / 1200))).toFixed(2)}s`;
+      }
+      if (lbl) {
+        lbl.textContent = text;
+        lbl.classList.toggle("idle", idle);
+      }
+    };
+
+    setFlow("svg-l-solar", "svg-t-solar", s.solar_w, this._fmtW(s.solar_w));
+    const batW = s.battery_w || 0;
+    const batTxt = s.battery_w === null || s.battery_w === undefined ? "—" : batW < -50 ? `← ${this._fmtW(-batW)}` : batW > 50 ? `${this._fmtW(batW)} →` : this._fmtW(batW);
+    setFlow("svg-l-bat", "svg-t-bat", batW, batTxt, batW < 0);
+    const gW = s.grid_w || 0;
+    const gTxt = s.grid_w === null || s.grid_w === undefined ? "—" : gW < -50 ? `${this._fmtW(-gW)} →` : gW > 50 ? `← ${this._fmtW(gW)}` : this._fmtW(gW);
+    setFlow("svg-l-grid", "svg-t-grid", gW, gTxt, gW > 0);
+    setFlow("svg-l-ev", "svg-t-ev", s.ev_power_w, this._fmtW(s.ev_power_w));
+    setFlow("svg-l-heater", "svg-t-heater", s.heater_power_w, this._fmtW(s.heater_power_w));
 
     setTxt("val-termo-temp", s.heater_temp_c !== null && s.heater_temp_c !== undefined ? Number(s.heater_temp_c).toFixed(1) : "—");
     setTxt("val-termo-pwr", p.heater_thermostat_idle ? "Reposo termostato" : this._fmtW(s.heater_power_w));
@@ -966,6 +991,14 @@ class SolarOrchestratorPanel extends HTMLElement {
     setTxt("val-ev-amps", s.ev_current_a ?? "—");
     setTxt("badge-ev-mode", (d.load_modes || {}).ev || "observing");
     setTxt("val-ev-reason", (p.why_by_device || {}).ev || "—");
+    const assistParts = [
+      `Apoyo red: ${p.ev_grid_assist_status || "disabled"}${p.ev_grid_assist_w > 0 ? ` (${this._fmtW(p.ev_grid_assist_w)})` : ""}`,
+      `Red hoy: ${Number(p.ev_grid_assist_today_wh || 0).toFixed(0)} Wh`,
+    ];
+    if (p.ev_solar_fraction_today_pct !== null && p.ev_solar_fraction_today_pct !== undefined) {
+      assistParts.push(`Solar VE hoy: ${Number(p.ev_solar_fraction_today_pct).toFixed(0)}%`);
+    }
+    setTxt("val-ev-assist", assistParts.join(" · "));
 
     const cfg = d.config || {};
     const poolInSeason = p.pool_in_season !== false && s.pool_in_season !== false;

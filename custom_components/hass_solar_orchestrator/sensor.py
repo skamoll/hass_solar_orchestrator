@@ -13,7 +13,14 @@ from homeassistant.components.sensor import (
     SensorStateClass,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import EntityCategory, UnitOfElectricCurrent, UnitOfPower, UnitOfTime
+from homeassistant.const import (
+    PERCENTAGE,
+    EntityCategory,
+    UnitOfElectricCurrent,
+    UnitOfEnergy,
+    UnitOfPower,
+    UnitOfTime,
+)
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
@@ -56,6 +63,8 @@ SENSORS: tuple[OrchestratorSensorDescription, ...] = (
                 else None
             ),
             "handoff_waiting_for_off": c.runtime_state.handoff_waiting_for_off,
+            "ev_grid_assist_status": p.ev_grid_assist_status,
+            "ev_extra_start_margin_amps": p.ev_extra_start_margin_amps,
         },
     ),
     OrchestratorSensorDescription(
@@ -94,6 +103,36 @@ SENSORS: tuple[OrchestratorSensorDescription, ...] = (
         state_class=SensorStateClass.MEASUREMENT,
         native_unit_of_measurement=UnitOfElectricCurrent.AMPERE,
         value_fn=lambda _c, p: p.recommended_ev_amps,
+    ),
+    OrchestratorSensorDescription(
+        key="ev_grid_assist_power",
+        translation_key="ev_grid_assist_power",
+        device_class=SensorDeviceClass.POWER,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfPower.WATT,
+        value_fn=lambda _c, p: p.ev_grid_assist_w,
+        attrs_fn=lambda _c, p: {
+            "status": p.ev_grid_assist_status,
+            "ev_surplus_ewma_w": p.ev_surplus_ewma_w,
+            "ev_surplus_trend_w_per_min": p.ev_surplus_trend_w_per_min,
+            "ev_grid_assist_session_wh": p.ev_grid_assist_session_wh,
+            "ev_extra_start_margin_amps": p.ev_extra_start_margin_amps,
+        },
+    ),
+    OrchestratorSensorDescription(
+        key="ev_grid_assist_energy_today",
+        translation_key="ev_grid_assist_energy_today",
+        device_class=SensorDeviceClass.ENERGY,
+        state_class=SensorStateClass.TOTAL_INCREASING,
+        native_unit_of_measurement=UnitOfEnergy.WATT_HOUR,
+        value_fn=lambda _c, p: p.ev_grid_assist_today_wh,
+    ),
+    OrchestratorSensorDescription(
+        key="ev_solar_fraction_today",
+        translation_key="ev_solar_fraction_today",
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=PERCENTAGE,
+        value_fn=lambda _c, p: p.ev_solar_fraction_today_pct,
     ),
     OrchestratorSensorDescription(
         key="pool_minutes_today",

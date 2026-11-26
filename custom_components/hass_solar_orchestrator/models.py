@@ -13,6 +13,15 @@ from .const import (
     DEFAULT_BOOT_GRACE_SECONDS,
     DEFAULT_CONTRACTED_POWER_W,
     DEFAULT_EMERGENCY_IMPORT_W,
+    DEFAULT_EV_GRID_ASSIST_BLOCK_P1,
+    DEFAULT_EV_GRID_ASSIST_ENABLED,
+    DEFAULT_EV_GRID_ASSIST_FALLING_W_PER_MIN,
+    DEFAULT_EV_GRID_ASSIST_MAX_FRACTION,
+    DEFAULT_EV_GRID_ASSIST_MAX_STARTS_PER_HOUR,
+    DEFAULT_EV_GRID_ASSIST_SESSION_WH,
+    DEFAULT_EV_GRID_ASSIST_STOP_AFTER_SECONDS,
+    DEFAULT_EV_GRID_ASSIST_SUNSET_GUARD_MINUTES,
+    DEFAULT_EV_GRID_ASSIST_TAU_SECONDS,
     DEFAULT_EV_MAX_AMPS,
     DEFAULT_EV_MIN_AMPS,
     DEFAULT_EV_MIN_RUN_SECONDS,
@@ -138,6 +147,7 @@ class EnergySnapshot:
     indoor_temp_c: float | None = None
     tariff_price_eur: float | None = None
     tariff_period: str | None = None
+    next_sunset: datetime | None = None
     critical_sensor_invalid: bool = False
     calendar_timezone: tzinfo | None = None
 
@@ -168,6 +178,17 @@ class OrchestratorConfig:
     settle_seconds: int = DEFAULT_SETTLE_SECONDS
     ev_min_run_seconds: int = DEFAULT_EV_MIN_RUN_SECONDS
     ev_min_stop_seconds: int = DEFAULT_EV_MIN_STOP_SECONDS
+
+    ev_grid_assist_enabled: bool = DEFAULT_EV_GRID_ASSIST_ENABLED
+    ev_grid_assist_max_fraction: float = DEFAULT_EV_GRID_ASSIST_MAX_FRACTION
+    ev_grid_assist_tau_seconds: int = DEFAULT_EV_GRID_ASSIST_TAU_SECONDS
+    ev_grid_assist_stop_after_seconds: int = DEFAULT_EV_GRID_ASSIST_STOP_AFTER_SECONDS
+    ev_grid_assist_session_wh: float = DEFAULT_EV_GRID_ASSIST_SESSION_WH
+    ev_grid_assist_block_p1: bool = DEFAULT_EV_GRID_ASSIST_BLOCK_P1
+    ev_grid_assist_max_price_eur: float | None = None
+    ev_grid_assist_falling_w_per_min: float = DEFAULT_EV_GRID_ASSIST_FALLING_W_PER_MIN
+    ev_grid_assist_sunset_guard_minutes: int = DEFAULT_EV_GRID_ASSIST_SUNSET_GUARD_MINUTES
+    ev_grid_assist_max_starts_per_hour: int = DEFAULT_EV_GRID_ASSIST_MAX_STARTS_PER_HOUR
 
     heater_enabled: bool = True
     heater_target_temp_c: float = DEFAULT_HEATER_TARGET_TEMP
@@ -321,6 +342,19 @@ class OrchestratorState:
     cloud_pocket_last_tick: datetime | None = None
     climate_advice_active: bool = False
 
+    ev_surplus_ewma_w: float | None = None
+    ev_surplus_ewma_at: datetime | None = None
+    ev_surplus_trend_w_per_min: float = 0.0
+    ev_grid_assist_low_since: datetime | None = None
+    ev_grid_assist_session_wh: float = 0.0
+    ev_grid_assist_last_tick: datetime | None = None
+    ev_grid_assist_today_wh: float = 0.0
+    ev_solar_today_wh: float = 0.0
+    ev_total_today_wh: float = 0.0
+    ev_assist_last_day: str | None = None
+    ev_start_timestamps: list[datetime] = field(default_factory=list)
+    ev_extra_start_margin_amps: int = 0
+
 
 @dataclass(frozen=True, slots=True)
 class LoadAction:
@@ -424,3 +458,11 @@ class DispatchPlan:
     cloud_pocket_episode_kwh: float = 0.0
     load_modes: dict[str, str] = field(default_factory=dict)
     pool_in_season: bool = True
+    ev_grid_assist_w: float = 0.0
+    ev_surplus_ewma_w: float | None = None
+    ev_surplus_trend_w_per_min: float = 0.0
+    ev_grid_assist_session_wh: float = 0.0
+    ev_grid_assist_today_wh: float = 0.0
+    ev_solar_fraction_today_pct: float | None = None
+    ev_extra_start_margin_amps: int = 0
+    ev_grid_assist_status: str = "disabled"
