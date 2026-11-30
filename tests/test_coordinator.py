@@ -623,7 +623,7 @@ async def test_heater_comfort_directive_reaches_engine_and_persists(make_coordin
     await coord.async_save_settings(
         {"heater_comfort_enabled": True, "heater_comfort_times": "21:00, 7:00"}
     )
-    assert coord.config.heater_comfort_times == "07:00,21:00"
+    assert coord.config.heater_comfort_times == "07:00, 21:00"
     tz = integration.dt_util.get_default_time_zone()
     # A grid step "now" (no prices known -> default price; window soon -> heat now).
     coord.config.heater_comfort_times = f"{(NOW.astimezone(tz) + timedelta(minutes=50)):%H:%M}"

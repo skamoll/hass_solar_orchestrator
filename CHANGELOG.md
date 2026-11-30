@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] - 2026-11-30
+
+### Added
+- Comfort times can be limited to weekdays and carry their own temperature: `07:00, 20:00, LX 17:00@45` (days L M X J V S D; `@45` = 45 °C). Grid heating stops at the highest pending need.
+
 ## [0.5.0] - 2026-12-01
 
 ### Added

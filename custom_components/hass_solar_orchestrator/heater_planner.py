@@ -20,6 +20,7 @@ It only *recommends*; the reactive engine keeps every electrical safety guard.
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -361,20 +362,57 @@ class HeaterPlan:
         }
 
 
-def parse_comfort_times(raw: str | Sequence[str] | None) -> tuple[tuple[int, int], ...]:
-    """'07:00, 20:30' -> ((7, 0), (20, 30)); invalid items are ignored."""
+_DAY_CODES = "LMXJVSD"  # lunes..domingo (Python weekday 0..6)
+_SPEC_RE = re.compile(
+    r"^(?:(?P<days>[LMXJVSD]+)\s+)?(?P<h>\d{1,2}):(?P<m>\d{2})(?:@(?P<t>\d{2}(?:[.,]\d)?))?$"
+)
+
+
+@dataclass(frozen=True, slots=True, order=True)
+class ComfortSpec:
+    """A hot-water need: HH:MM, optionally only some weekdays and with its own temperature."""
+
+    hour: int
+    minute: int
+    days: tuple[int, ...] = ()  # empty = every day
+    temp_c: float | None = None  # None = the global comfort temperature
+
+    def applies_to(self, weekday: int) -> bool:
+        return not self.days or weekday in self.days
+
+    def __str__(self) -> str:
+        days = "".join(_DAY_CODES[d] for d in self.days)
+        temp = "" if self.temp_c is None else f"@{self.temp_c:g}"
+        return f"{days + ' ' if days else ''}{self.hour:02d}:{self.minute:02d}{temp}"
+
+
+def parse_comfort_times(raw: str | Sequence[str] | None) -> tuple[ComfortSpec, ...]:
+    """Parse comfort needs; invalid items are ignored.
+
+    ``'07:00, 20:00, LX 17:00@45'`` -> daily 07:00 and 20:00 at the global temperature,
+    plus Monday and Wednesday (L, X) 17:00 at 45 °C. Days: L M X J V S D.
+    """
     if raw is None:
         return ()
-    items = raw.replace(";", ",").split(",") if isinstance(raw, str) else list(raw)
-    out: set[tuple[int, int]] = set()
+    items = re.split(r"[,;]", raw) if isinstance(raw, str) else list(raw)
+    out: set[ComfortSpec] = set()
     for item in items:
-        try:
-            hh, mm = (int(x) for x in str(item).strip().split(":", 1))
-        except ValueError:
+        m = _SPEC_RE.match(str(item).strip().upper())
+        if not m:
             continue
-        if 0 <= hh <= 23 and 0 <= mm <= 59:
-            out.add((hh, mm))
+        hh, mm = int(m["h"]), int(m["m"])
+        if not (0 <= hh <= 23 and 0 <= mm <= 59):
+            continue
+        days = tuple(sorted({_DAY_CODES.index(c) for c in m["days"]})) if m["days"] else ()
+        temp = float(m["t"].replace(",", ".")) if m["t"] else None
+        if temp is not None and not 30.0 <= temp <= 75.0:
+            continue
+        out.add(ComfortSpec(hh, mm, () if len(days) == 7 else days, temp))
     return tuple(sorted(out))
+
+
+def format_comfort_times(specs: Sequence[ComfortSpec]) -> str:
+    return ", ".join(str(s) for s in specs)
 
 
 def build_heater_plan(
@@ -383,7 +421,7 @@ def build_heater_plan(
     enabled: bool,
     temp_c: float | None,
     model: HeaterModel,
-    comfort_times: Sequence[tuple[int, int]],
+    comfort_times: Sequence[ComfortSpec],
     comfort_temp_c: float,
     solar_target_c: float,
     surplus_w_by_hour: Mapping[datetime, float],
@@ -408,14 +446,14 @@ def build_heater_plan(
         )
     tz = now.tzinfo or UTC
     solar_cap_c = min(solar_target_c, model.max_c)
-    comfort_c = min(comfort_temp_c, model.max_c - 0.5)
-    if comfort_temp_c > model.max_c - 0.5:
-        warnings_list = [
+    cap_c = model.max_c - 0.5
+    warnings_list: list[str] = []
+    wanted = [comfort_temp_c, *(c.temp_c for c in comfort_times if c.temp_c is not None)]
+    if max(wanted) > cap_c:
+        warnings_list.append(
             f"El termostato del termo corta a {model.max_c:.1f} °C: el confort se limita a "
-            f"{comfort_c:.1f} °C."
-        ]
-    else:
-        warnings_list = []
+            f"{cap_c:.1f} °C."
+        )
 
     # ---- step grid (real time, DST-safe), first step partial up to the next boundary
     now_utc = now.astimezone(UTC)
@@ -442,16 +480,21 @@ def build_heater_plan(
     decay = [math.exp(-model.k_per_h * h) for h in hours]
 
     # ---- comfort windows inside the horizon: index of the step that starts at/after it
-    windows: list[tuple[datetime, int]] = []
+    windows: list[tuple[datetime, int, float]] = []
     day0 = now.astimezone(tz).date()
     for day_offset in (0, 1):
-        for hh, mm in comfort_times:
-            naive = datetime.combine(day0 + timedelta(days=day_offset), datetime.min.time())
-            at = naive.replace(hour=hh, minute=mm, tzinfo=tz).astimezone(UTC).astimezone(tz)
+        day = day0 + timedelta(days=day_offset)
+        for spec in comfort_times:
+            if not spec.applies_to(day.weekday()):
+                continue
+            naive = datetime.combine(day, datetime.min.time())
+            at = naive.replace(hour=spec.hour, minute=spec.minute, tzinfo=tz)
+            at = at.astimezone(UTC).astimezone(tz)
             if not now < at <= end_utc:
                 continue
             idx = next((i for i, s in enumerate(starts) if s >= at.astimezone(UTC)), n)
-            windows.append((at, idx))
+            target = min(spec.temp_c if spec.temp_c is not None else comfort_temp_c, cap_c)
+            windows.append((at, idx, target))
     windows.sort()
 
     solar = [False] * n
@@ -487,7 +530,7 @@ def build_heater_plan(
     # 2) Grid top-up per comfort window: cheapest step first, latest on ties.
     temps = simulate()
     unusable: set[int] = set()
-    for _at, w_idx in windows:
+    for _at, w_idx, comfort_c in windows:
         for _ in range(n):
             if temp_at(w_idx, temps) >= comfort_c + COMFORT_MARGIN_C or w_idx == 0:
                 break
@@ -524,11 +567,11 @@ def build_heater_plan(
     comfort_windows = tuple(
         ComfortWindow(
             at=at,
-            target_c=comfort_c,
+            target_c=target,
             predicted_c=temp_at(idx, temps),
-            met=temp_at(idx, temps) >= comfort_c - 0.05,
+            met=temp_at(idx, temps) >= target - 0.05,
         )
-        for at, idx in windows
+        for at, idx, target in windows
     )
     steps = tuple(
         HeaterStep(

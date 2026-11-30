@@ -944,7 +944,7 @@ class SolarOrchestratorPanel extends HTMLElement {
               </div>
               <div class="limit-box">
                 <label for="inp-comfort-times">Horas de ducha</label>
-                <div class="inp-unit"><input id="inp-comfort-times" data-cfg="heater_comfort_times" type="text" placeholder="07:00,20:00" style="width:120px"></div>
+                <div class="inp-unit"><input id="inp-comfort-times" data-cfg="heater_comfort_times" type="text" placeholder="07:00, 20:00, LX 17:00@45" title="HH:MM separadas por comas. Días opcionales (L M X J V S D) y temperatura propia con @: «LX 17:00@45» = lunes y miércoles a las 17:00 a 45 °C." style="width:220px"></div>
               </div>
               <div class="limit-box">
                 <label for="inp-comfort-temp">Temperatura mínima</label>
