@@ -204,6 +204,7 @@ class OrchestratorConfig:
     heater_comfort_enabled: bool = False
     heater_comfort_times: str = "07:00,20:00"
     heater_comfort_temp_c: float = 40.0
+    heater_comfort_schedule: str = ""  # HA schedule helper (visual weekly editor), "" = text times
     heater_comfort_max_minutes: int = 240  # one comfort run never exceeds this (no-progress guard)
     heater_comfort_lockout_minutes: int = 120
 
