@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.3] - 2026-11-30
+
+### Fixed
+- Panel: the hot-water settings card no longer overflows (stacked full-width fields); operational-limit boxes can't overflow either.
+- "Editar la semana" opens Home Assistant's dialog on its settings view (the visual week editor) and falls back to Settings → Helpers if the dialog doesn't open.
+
 ## [0.6.2] - 2026-11-30
 
 ### Added
