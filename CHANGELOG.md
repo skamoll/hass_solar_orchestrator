@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-11-30
+
+### Added
+- **Zero-config hourly PV forecast for the planner:** reads the same hourly forecast as the Energy dashboard from any loaded Forecast.Solar, Solcast or Open-Meteo Solar Forecast entry (`energy.async_get_solar_forecast`), summing roof planes. Used when the configured forecast sensors expose no hourly attributes (e.g. core Forecast.Solar).
+- **Hourly prices from the 2.0TD schedule:** with `tariff_mode = manual_20td`, every planned hour gets its P1/P2/P3 price, so grid top-up lands in the cheapest periods without a price sensor.
+
 ## [0.4.0] - 2026-11-30
 
 ### Added

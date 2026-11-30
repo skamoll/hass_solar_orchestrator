@@ -541,3 +541,72 @@ async def test_hourly_plan_is_shadow_only_and_persisted(make_coordinator):
     saved = coord._store.async_save.await_args.args[0]
     assert "planner_base_load_w" in saved
     assert "planner_shadow_history" in saved
+
+
+async def test_energy_platform_pv_forecast_feeds_planner(make_coordinator, monkeypatch):
+    from homeassistant.config_entries import ConfigEntryState
+
+    from custom_components.hass_solar_orchestrator.const import (
+        CONF_EV_CONNECTED_ENTITY,
+        CONF_EV_SOC_ENTITY,
+    )
+
+    coord, report = make_coordinator()
+    coord.entry.data[CONF_EV_CONNECTED_ENTITY] = "binary_sensor.ev_plugged"
+    coord.entry.data[CONF_EV_SOC_ENTITY] = "sensor.ev_soc"
+    report("binary_sensor.ev_plugged", "on")
+    report("sensor.ev_soc", "50", "%")
+    tz = integration.dt_util.get_default_time_zone()
+    base = NOW.astimezone(tz).replace(minute=0)
+    wh = {(base + timedelta(hours=i)).isoformat(): 5000 for i in range(8)}
+
+    plane_a = SimpleNamespace(domain="forecast_solar", entry_id="a", state=ConfigEntryState.LOADED)
+    plane_b = SimpleNamespace(domain="forecast_solar", entry_id="b", state=ConfigEntryState.LOADED)
+    off = SimpleNamespace(domain="forecast_solar", entry_id="c", state=ConfigEntryState.NOT_LOADED)
+    coord.hass.config_entries.async_entries.return_value = [plane_a, plane_b, off]
+
+    async def fake_forecast(_hass, entry_id):
+        assert entry_id != "c"
+        return {"wh_hours": wh}
+
+    platform = SimpleNamespace(async_get_solar_forecast=fake_forecast)
+    fake_integration = SimpleNamespace(async_get_platform=AsyncMock(return_value=platform))
+    monkeypatch.setattr(
+        integration, "async_get_integration", AsyncMock(return_value=fake_integration)
+    )
+
+    await coord._async_update_data()
+
+    payload = coord.get_hourly_plan_payload()
+    assert payload["pv_forecast_source"] == "forecast_solar"
+    first = next(iter(coord._energy_pv.values()))
+    assert first == 10.0  # two planes summed: 2 x 5 kWh
+    assert payload["plan"]["solar_kwh"] > 0
+    assert payload["plan"]["pv_coverage"] > 0
+
+
+async def test_manual_20td_schedule_provides_hourly_prices(make_coordinator):
+    from custom_components.hass_solar_orchestrator.const import (
+        CONF_EV_CONNECTED_ENTITY,
+        CONF_EV_SOC_ENTITY,
+    )
+
+    coord, report = make_coordinator()
+    coord.config.tariff_mode = "manual_20td"
+    coord.config.tariff_p1_eur = 0.3
+    coord.config.tariff_p2_eur = 0.2
+    coord.config.tariff_p3_eur = 0.1
+    coord.config.ev_allow_grid_topup = True
+    coord.entry.data[CONF_EV_CONNECTED_ENTITY] = "binary_sensor.ev_plugged"
+    coord.entry.data[CONF_EV_SOC_ENTITY] = "sensor.ev_soc"
+    report("binary_sensor.ev_plugged", "on")
+    report("sensor.ev_soc", "80", "%")  # ~6.7 kWh: fits in the P3 hours
+
+    await coord._async_update_data()
+
+    plan = coord.get_hourly_plan_payload()["plan"]
+    assert plan["price_coverage"] == 1.0
+    assert {s["price_eur_kwh"] for s in plan["slots"]} <= {0.3, 0.2, 0.1}
+    assert plan["grid_kwh"] > 0
+    # Grid energy only in the cheapest (P3) hours when they suffice.
+    assert all(s["price_eur_kwh"] == 0.1 for s in plan["slots"] if s["ev_grid_kwh"] > 0)
