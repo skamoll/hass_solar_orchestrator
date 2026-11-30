@@ -50,6 +50,23 @@ def _hourly_plan_attrs(c: SolarOrchestratorCoordinator) -> dict[str, Any]:
     }
 
 
+def _heater_plan_attrs(c: SolarOrchestratorCoordinator) -> dict[str, Any]:
+    payload = c.get_heater_plan_payload()
+    plan = payload["plan"] or {}
+    return {
+        "summary": plan.get("summary"),
+        "comfort_times": payload["comfort_times"],
+        "comfort_temp_c": payload["comfort_temp_c"],
+        "windows": plan.get("windows", []),
+        "solar_kwh": plan.get("solar_kwh"),
+        "grid_kwh": plan.get("grid_kwh"),
+        "est_grid_cost_eur": plan.get("est_grid_cost_eur"),
+        "model": plan.get("model"),
+        "warnings": plan.get("warnings", []),
+        "slots": plan.get("slots", []),
+    }
+
+
 @dataclass(frozen=True, kw_only=True)
 class OrchestratorSensorDescription(SensorEntityDescription):
     """Describe an orchestrator sensor."""
@@ -163,6 +180,29 @@ SENSORS: tuple[OrchestratorSensorDescription, ...] = (
         value_fn=lambda c, _p: round(c.hourly_plan.grid_kwh, 2) if c.hourly_plan else None,
     ),
     OrchestratorSensorDescription(
+        key="heater_comfort_plan",
+        translation_key="heater_comfort_plan",
+        value_fn=lambda c, _p: c.heater_plan.status if c.heater_plan else None,
+        attrs_fn=lambda c, _p: _heater_plan_attrs(c),
+    ),
+    OrchestratorSensorDescription(
+        key="heater_next_comfort_temp",
+        translation_key="heater_next_comfort_temp",
+        device_class=SensorDeviceClass.TEMPERATURE,
+        native_unit_of_measurement="°C",
+        suggested_display_precision=1,
+        value_fn=lambda c, _p: (
+            round(w.predicted_c, 1)
+            if c.heater_plan and (w := c.heater_plan.next_window())
+            else None
+        ),
+        attrs_fn=lambda c, _p: (
+            {"at": w.at.isoformat(), "target_c": w.target_c, "met": w.met}
+            if c.heater_plan and (w := c.heater_plan.next_window())
+            else None
+        ),
+    ),
+    OrchestratorSensorDescription(
         key="ev_solar_fraction_today",
         translation_key="ev_solar_fraction_today",
         state_class=SensorStateClass.MEASUREMENT,
@@ -232,7 +272,7 @@ class OrchestratorSensor(OrchestratorEntity, SensorEntity):
 
     entity_description: OrchestratorSensorDescription
     # The hourly plan's slot list changes every replan; keep it out of the recorder.
-    _unrecorded_attributes = frozenset({"slots", "accuracy", "warnings"})
+    _unrecorded_attributes = frozenset({"slots", "accuracy", "warnings", "windows", "model"})
 
     def __init__(
         self,

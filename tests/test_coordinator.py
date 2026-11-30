@@ -610,3 +610,60 @@ async def test_manual_20td_schedule_provides_hourly_prices(make_coordinator):
     assert plan["grid_kwh"] > 0
     # Grid energy only in the cheapest (P3) hours when they suffice.
     assert all(s["price_eur_kwh"] == 0.1 for s in plan["slots"] if s["ev_grid_kwh"] > 0)
+
+
+async def test_heater_comfort_directive_reaches_engine_and_persists(make_coordinator):
+    from custom_components.hass_solar_orchestrator.const import CONF_HEATER_TEMP_ENTITY
+
+    coord, report = make_coordinator()
+    coord.entry.data[CONF_HEATER_TEMP_ENTITY] = "sensor.water"
+    report("sensor.water", "25", "°C")
+    report("sensor.grid", "300")
+    report("sensor.solar", "0", "kW")
+    await coord.async_save_settings(
+        {"heater_comfort_enabled": True, "heater_comfort_times": "21:00, 7:00"}
+    )
+    assert coord.config.heater_comfort_times == "07:00,21:00"
+    tz = integration.dt_util.get_default_time_zone()
+    # A grid step "now" (no prices known -> default price; window soon -> heat now).
+    coord.config.heater_comfort_times = f"{(NOW.astimezone(tz) + timedelta(minutes=50)):%H:%M}"
+
+    await coord._async_update_data()  # builds the heater plan
+    payload = coord.get_heater_plan_payload()
+    assert payload["enabled"] is True
+    assert payload["plan"]["status"] in ("grid_planned", "at_risk")
+    snap = coord._with_heater_directive(coord._build_snapshot())
+    assert snap.heater_comfort_heat_now is True
+    assert snap.heater_comfort_target_c == 41.0
+
+    await coord.async_save_state()
+    saved = coord._store.async_save.await_args.args[0]
+    assert saved["heater_comfort_enabled"] is True
+    assert "model" in saved["heater_learner"]
+
+
+async def test_invalid_comfort_times_rejected(make_coordinator):
+    coord, _ = make_coordinator()
+    with pytest.raises(ServiceValidationError):
+        await coord.async_save_settings({"heater_comfort_times": "mañana"})
+
+
+async def test_stale_water_temperature_blocks_comfort_directive(make_coordinator):
+    from custom_components.hass_solar_orchestrator.const import CONF_HEATER_TEMP_ENTITY
+
+    coord, report = make_coordinator()
+    coord.entry.data[CONF_HEATER_TEMP_ENTITY] = "sensor.water"
+    report("sensor.water", "25", "°C", age=3600)  # frozen for an hour
+    report("sensor.grid", "300")
+    report("sensor.solar", "0", "kW")
+    tz = integration.dt_util.get_default_time_zone()
+    await coord.async_save_settings(
+        {
+            "heater_comfort_enabled": True,
+            "heater_comfort_times": f"{(NOW.astimezone(tz) + timedelta(minutes=50)):%H:%M}",
+        }
+    )
+    await coord._async_update_data()
+    assert coord.get_heater_plan_payload()["plan"]["status"] == "no_data"
+    snap = coord._with_heater_directive(coord._build_snapshot())
+    assert snap.heater_comfort_heat_now is False
