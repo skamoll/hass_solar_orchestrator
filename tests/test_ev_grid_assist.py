@@ -708,3 +708,24 @@ def test_passing_clouds_are_bridged_with_default_guards() -> None:
     assert _sim_cloud_dips() == (1, 0)
     starts_off, pauses_off = _sim_cloud_dips(ev_grid_assist_enabled=False)
     assert starts_off >= 6 and pauses_off >= 6
+
+
+async def test_options_form_defaults_pass_their_own_selectors() -> None:
+    """Every default the options form shows must be submittable as-is.
+
+    Regression: the falling-threshold selector had min=10 while its default and
+    documented "disabled" value is 0, so the form could never be saved.
+    """
+    from custom_components.hass_solar_orchestrator.config_flow import SolarOrchestratorOptionsFlow
+
+    entry = SimpleNamespace(entry_id="defaults", data={}, options={})
+    opt_flow = SolarOrchestratorOptionsFlow()
+    with patch.object(SolarOrchestratorOptionsFlow, "config_entry", new=entry, create=True):
+        form = await opt_flow.async_step_init()
+    schema = form["data_schema"]
+    defaults = {}
+    for marker in schema.schema:
+        default = marker.default() if callable(marker.default) else None
+        if default is not None:
+            defaults[str(marker)] = default
+    schema(defaults)  # raises vol.Invalid if any default violates its selector
