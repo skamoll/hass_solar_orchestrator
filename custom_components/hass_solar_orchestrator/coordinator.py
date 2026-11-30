@@ -11,15 +11,16 @@ import time
 from collections import deque
 from collections.abc import Callable
 from dataclasses import asdict
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import Event, HomeAssistant, valid_entity_id
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+from homeassistant.loader import async_get_integration
 from homeassistant.util import dt as dt_util
 
 from .const import (
@@ -124,6 +125,7 @@ from .engine import (
     evaluate,
     evaluate_profile_preview,
     is_forbidden_entity,
+    manual_20td_period,
 )
 from .models import (
     CONF_POOL_SEASON_ENABLED,
@@ -141,6 +143,7 @@ from .models import (
     is_valid_month_day,
 )
 from .planner import (
+    PLAN_HORIZON_HOURS,
     BaseLoadLearner,
     HourlyPlan,
     HourOutcome,
@@ -252,6 +255,11 @@ def _parse_dt(raw: Any) -> datetime | None:
         return None
 
 
+_ENERGY_FORECAST_DOMAINS = frozenset(
+    {"forecast_solar", "solcast_solar", "open_meteo_solar_forecast"}
+)
+
+
 class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
     """Coordinates snapshot acquisition, pure engine evaluation, and serialized execution."""
 
@@ -295,6 +303,10 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
         self._hourly_plan_at: datetime | None = None
         self._base_load = BaseLoadLearner()
         self._shadow = ShadowTracker()
+        # Hourly PV forecast from HA energy platforms (Forecast.Solar, Solcast, Open-Meteo…).
+        self._energy_pv: dict[datetime, float] = {}
+        self._energy_pv_at: datetime | None = None
+        self._energy_pv_source: str | None = None
         if self.config.load_modes is None:
             self.config.load_modes = {"pool": "observing", "heater": "observing", "ev": "observing"}
 
@@ -1129,6 +1141,10 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
 
     async def _async_update_data(self) -> DispatchPlan:
         await self._async_refresh_weather_cache()
+        try:
+            await self._async_refresh_energy_pv_forecast()
+        except Exception:
+            _LOGGER.exception("Energy-platform PV forecast refresh failed; planner unaffected")
         self._active_conflicts = self.detect_all_conflicts()
         snapshot = self._build_snapshot()
         if self.config.ev_boost_until and snapshot.now >= self.config.ev_boost_until:
@@ -1671,6 +1687,10 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
             if st is not None:
                 for hour, kwh in parse_pv_forecast(st.attributes, tz).items():
                     pv_series.setdefault(hour, kwh)
+        if not pv_series and self._energy_pv:
+            # Sensors without hourly attributes (e.g. core Forecast.Solar): use the
+            # Energy-dashboard forecast automatically.
+            pv_series = dict(self._energy_pv)
         price_series: dict[datetime, float] = {}
         tariff_id = data.get(CONF_TARIFF_PRICE_ENTITY)
         price_unit_ok = True
@@ -1682,6 +1702,17 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
                 )
                 is not None
             )
+        if not price_series and self.config.tariff_mode == "manual_20td":
+            # Known 2.0TD schedule: derive every hour's price from its P1/P2/P3 period.
+            prices = {
+                "P1": self.config.tariff_p1_eur,
+                "P2": self.config.tariff_p2_eur,
+                "P3": self.config.tariff_p3_eur,
+            }
+            hour0 = local_now.replace(minute=0, second=0, microsecond=0).astimezone(UTC)
+            for i in range(PLAN_HORIZON_HOURS + 1):
+                h_local = (hour0 + timedelta(hours=i)).astimezone(tz)
+                price_series[h_local] = prices[manual_20td_period(h_local)]
         if not price_series and price_unit_ok and snapshot.tariff_price_eur is not None:
             price_series = {
                 local_now.replace(minute=0, second=0, microsecond=0): snapshot.tariff_price_eur
@@ -1704,10 +1735,52 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
             import_limit_w=max(0.0, cfg.contracted_power_w - cfg.icp_margin_w),
         )
 
+    async def _async_refresh_energy_pv_forecast(self) -> None:
+        """Zero-config hourly PV forecast via HA energy platforms (every 15 min).
+
+        Any loaded integration exposing ``energy.async_get_solar_forecast`` (the
+        same source as the Energy dashboard) is used; multiple entries (e.g. one
+        Forecast.Solar entry per roof plane) are summed.
+        """
+        now = dt_util.utcnow()
+        if self._energy_pv_at is not None and now - self._energy_pv_at < timedelta(minutes=15):
+            return
+        self._energy_pv_at = now
+        tz = dt_util.get_default_time_zone()
+        total: dict[datetime, float] = {}
+        sources: list[str] = []
+        for entry in self.hass.config_entries.async_entries():
+            if (
+                entry.domain not in _ENERGY_FORECAST_DOMAINS
+                or entry.state is not ConfigEntryState.LOADED
+            ):
+                continue
+            try:
+                integration = await async_get_integration(self.hass, entry.domain)
+                platform = await integration.async_get_platform("energy")
+                fetch = getattr(platform, "async_get_solar_forecast", None)
+                if fetch is None:
+                    continue
+                data = await fetch(self.hass, entry.entry_id)
+            except Exception:  # one broken provider must not hide the others
+                _LOGGER.debug("No energy forecast from %s", entry.domain, exc_info=True)
+                continue
+            if not isinstance(data, dict):
+                continue
+            series = parse_pv_forecast(data, tz)
+            if not series:
+                continue
+            sources.append(entry.domain)
+            for hour, kwh in series.items():
+                total[hour] = total.get(hour, 0.0) + kwh
+        self._energy_pv = total
+        self._energy_pv_source = ", ".join(sorted(set(sources))) or None
+
     def get_hourly_plan_payload(self) -> dict[str, Any]:
         """JSON payload: current read-only plan plus shadow accuracy."""
         return {
             "mode": "shadow",
+            "pv_forecast_source": self._energy_pv_source,
             "plan": self.hourly_plan.as_dict() if self.hourly_plan else None,
             "accuracy": self._shadow.accuracy(),
             "recent_hours": [o.as_dict() for o in self._shadow.history[-24:]],

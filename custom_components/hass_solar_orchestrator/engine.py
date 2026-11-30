@@ -218,7 +218,7 @@ def _ev_grid_assist_block_reason(
     if config.ev_grid_assist_block_p1:
         if (
             config.tariff_mode == "manual_20td"
-            and _manual_20td_period(snapshot.calendar_time) == "P1"
+            and manual_20td_period(snapshot.calendar_time) == "P1"
         ):
             return "p1"
         if (
@@ -484,7 +484,7 @@ def _evaluate_storm_alert(snapshot: EnergySnapshot) -> bool:
     return bad_days >= 2
 
 
-def _manual_20td_period(calendar_time: datetime) -> str:
+def manual_20td_period(calendar_time: datetime) -> str:
     """Return Spanish 2.0TD tariff period ('P1', 'P2', or 'P3') for local civil time."""
     hour = calendar_time.hour
     weekday = calendar_time.weekday()
@@ -502,7 +502,7 @@ def _effective_tariff_price(snapshot: EnergySnapshot, config: OrchestratorConfig
     if config.tariff_mode == "sensor":
         return snapshot.tariff_price_eur
     if config.tariff_mode == "manual_20td":
-        period = _manual_20td_period(snapshot.calendar_time)
+        period = manual_20td_period(snapshot.calendar_time)
         return {
             "P1": config.tariff_p1_eur,
             "P2": config.tariff_p2_eur,
