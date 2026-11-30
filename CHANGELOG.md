@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.2] - 2026-11-30
+
+### Fixed
+- Options form could not be saved: the "solar production falling threshold" selector required a minimum of 10 W/min while its default and documented "disabled" value is 0. A regression test now checks that every default in the options form passes its own selector.
+
 ## [0.4.1] - 2026-11-30
 
 ### Added

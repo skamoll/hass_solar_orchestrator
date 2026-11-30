@@ -453,7 +453,7 @@ class SolarOrchestratorOptionsFlow(OptionsFlow):
                     ),
                 ): NumberSelector(
                     NumberSelectorConfig(
-                        min=10,
+                        min=0,
                         max=500,
                         step=10,
                         mode=NumberSelectorMode.BOX,
