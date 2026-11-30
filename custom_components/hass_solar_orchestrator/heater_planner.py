@@ -447,7 +447,19 @@ def specs_from_schedule(schedule: Mapping[str, Any] | None) -> tuple[ComfortSpec
 
 
 def format_comfort_times(specs: Sequence[ComfortSpec]) -> str:
-    return ", ".join(str(s) for s in specs)
+    """Compact text: same time and temperature on several days are merged.
+
+    ``L 07:00, M 07:00, … D 07:00, L 19:00@45, X 19:00@45`` -> ``07:00, LX 19:00@45``.
+    """
+    groups: dict[tuple[int, int, float | None], set[int]] = {}
+    for spec in specs:
+        days = groups.setdefault((spec.hour, spec.minute, spec.temp_c), set())
+        days.update(spec.days or range(7))
+    merged = [
+        ComfortSpec(hh, mm, () if len(days) == 7 else tuple(sorted(days)), temp)
+        for (hh, mm, temp), days in groups.items()
+    ]
+    return ", ".join(str(s) for s in sorted(merged))
 
 
 def build_heater_plan(

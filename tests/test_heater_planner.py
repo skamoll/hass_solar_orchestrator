@@ -226,3 +226,25 @@ def test_specs_from_ha_schedule_helper() -> None:
     now = datetime(2026, 11, 30, 10, 0, tzinfo=TZ)
     plan = _plan(now, temp_c=30.0, comfort_times=specs)
     assert [(w.at.hour, w.target_c) for w in plan.windows] == [(19, 45.0), (7, 40.0)]
+
+
+def test_format_groups_days_with_same_time_and_temperature() -> None:
+    from custom_components.hass_solar_orchestrator.heater_planner import specs_from_schedule
+
+    days = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+    schedule = {
+        d: [
+            {"from": "07:00:00", "to": "08:00:00"},
+            *(
+                [{"from": "19:00:00", "to": "20:00:00", "data": {"temperatura": 45}}]
+                if d in ("monday", "wednesday")
+                else []
+            ),
+            {"from": "20:00:00", "to": "21:00:00"},
+        ]
+        for d in days
+    }
+    text = format_comfort_times(specs_from_schedule(schedule))
+    assert text == "07:00, LX 19:00@45, 20:00"
+    # Round-trip: the compact text parses back to the same needs.
+    assert format_comfort_times(parse_comfort_times(text)) == text
