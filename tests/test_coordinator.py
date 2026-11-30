@@ -667,3 +667,81 @@ async def test_stale_water_temperature_blocks_comfort_directive(make_coordinator
     assert coord.get_heater_plan_payload()["plan"]["status"] == "no_data"
     snap = coord._with_heater_directive(coord._build_snapshot())
     assert snap.heater_comfort_heat_now is False
+
+
+def test_conflicts_only_for_automations_acting_on_the_load(make_coordinator):
+    from homeassistant.components.automation import DATA_COMPONENT
+
+    coord, _ = make_coordinator()
+
+    def auto(eid, actions=None, refs=(), raw=True):
+        ent = SimpleNamespace(entity_id=eid, referenced_entities=set(refs))
+        if raw:
+            ent.raw_config = {"actions": actions or []}
+        return ent
+
+    autos = [
+        auto(
+            "automation.heat_at_night",
+            [{"action": "switch.turn_on", "target": {"entity_id": "switch.water"}}],
+        ),
+        auto(
+            "automation.termo_notify",
+            [{"action": "notify.mobile", "data": {"message": "hi"}}],
+            refs=("switch.water",),
+        ),  # only reads it (condition)
+        auto(
+            "automation.termo_audit_off",
+            [{"action": "switch.turn_on", "target": {"entity_id": "switch.water"}}],
+        ),
+        auto("automation.legacy_no_raw", refs=("switch.water",), raw=False),
+        auto(  # pool automation that only CHECKS the heater inside a choose
+            "automation.pool_checks_heater",
+            [
+                {
+                    "choose": [
+                        {
+                            "conditions": [
+                                {"condition": "state", "entity_id": "switch.water", "state": "off"}
+                            ],
+                            "sequence": [
+                                {"action": "switch.turn_on", "target": {"entity_id": "switch.pool"}}
+                            ],
+                        }
+                    ]
+                }
+            ],
+        ),
+        auto(  # nested service call on the heater inside if/then
+            "automation.nested_heater",
+            [
+                {
+                    "if": [{"condition": "time", "after": "03:00"}],
+                    "then": [{"action": "homeassistant.turn_off", "entity_id": "switch.water"}],
+                }
+            ],
+        ),
+    ]
+    coord.hass.data = {DATA_COMPONENT: SimpleNamespace(entities=autos)}
+    on = {
+        "automation.heat_at_night": "on",
+        "automation.termo_notify": "on",
+        "automation.termo_audit_off": "off",
+        "automation.legacy_no_raw": "on",
+        "automation.pool_checks_heater": "on",
+        "automation.nested_heater": "on",
+    }
+    real_get = coord.hass.states.get.side_effect
+
+    def get(eid):
+        if eid in on:
+            return SimpleNamespace(state=on[eid], attributes={"friendly_name": eid})
+        return real_get(eid)
+
+    coord.hass.states.get.side_effect = get
+    found = {c["entity_id"] for c in coord.detect_conflicts("heater")}
+    assert found == {
+        "automation.heat_at_night",
+        "automation.legacy_no_raw",
+        "automation.nested_heater",
+    }

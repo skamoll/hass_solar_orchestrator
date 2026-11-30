@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import math
 import re
@@ -270,6 +271,33 @@ _HEATER_TEMP_MAX_AGE = timedelta(minutes=30)
 _ENERGY_FORECAST_DOMAINS = frozenset(
     {"forecast_solar", "solcast_solar", "open_meteo_solar_forecast"}
 )
+
+
+_CONDITION_KEYS = frozenset({"condition", "conditions", "if", "while", "until"})
+
+
+def _service_call_targets(node: Any) -> list[str]:
+    """Serialized target/data of every service call in an automation action tree.
+
+    Conditions (``if``/``choose`` conditions, ``while``/``until``) are skipped, so an
+    automation that only *checks* an entity's state is not treated as controlling it.
+    """
+    found: list[str] = []
+    if isinstance(node, list):
+        for item in node:
+            found.extend(_service_call_targets(item))
+    elif isinstance(node, dict):
+        service = node.get("action", node.get("service"))
+        if isinstance(service, str) and "." in service:
+            found.append(
+                json.dumps(
+                    [node.get("target"), node.get("entity_id"), node.get("data")], default=str
+                )
+            )
+        for key, value in node.items():
+            if key not in _CONDITION_KEYS and isinstance(value, (list, dict)):
+                found.extend(_service_call_targets(value))
+    return found
 
 
 class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
@@ -1515,15 +1543,59 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
         await self.async_save_state()
         await self.async_request_refresh()
 
+    def _controlled_entities(self, load_id: str) -> tuple[str, ...]:
+        """Entities the orchestrator writes for a load (what a competing automation would hit)."""
+        data = {**self.entry.data, **self.entry.options}
+        keys = {
+            "heater": (CONF_HEATER_SWITCH_ENTITY,),
+            "pool": (CONF_POOL_SWITCH_ENTITY,),
+            "ev": (CONF_EV_MODE_ENTITY, CONF_EV_CURRENT_ENTITY, CONF_EV_MIN_CURRENT_ENTITY),
+        }.get(load_id, ())
+        return tuple(str(data[k]) for k in keys if data.get(k))
+
     def detect_conflicts(self, load_id: str) -> list[dict[str, str]]:
-        """Detect enabled HA automations competing for the same load (V3-M10)."""
+        """Detect enabled HA automations that ACT on the same load (V3-M10).
+
+        An automation conflicts only if its actions target an entity the orchestrator
+        controls for this load; automations that merely read it (notifications, audits,
+        conditions) are ignored. Without raw config, any reference counts (conservative).
+        Falls back to name patterns when automations or control entities are unknown.
+        """
+        targets = self._controlled_entities(load_id)
+        component = None
+        with contextlib.suppress(Exception):
+            from homeassistant.components.automation import DATA_COMPONENT
+
+            hass_data = self.hass.data
+            component = hass_data.get(DATA_COMPONENT) if isinstance(hass_data, dict) else None
+        conflicts: list[dict[str, str]] = []
+        if targets and component is not None:
+            for ent in list(getattr(component, "entities", ())):
+                st = self.hass.states.get(ent.entity_id)
+                if st is None or st.state != "on":
+                    continue
+                raw = getattr(ent, "raw_config", None)
+                if isinstance(raw, dict):
+                    called = _service_call_targets(raw.get("actions", raw.get("action")))
+                    hit = any(t in blob for t in targets for blob in called)
+                else:
+                    refs = getattr(ent, "referenced_entities", set()) or set()
+                    hit = any(t in refs for t in targets)
+                if hit:
+                    conflicts.append(
+                        {
+                            "load": load_id,
+                            "entity_id": ent.entity_id,
+                            "alias": str(st.attributes.get("friendly_name", ent.entity_id)),
+                        }
+                    )
+            return conflicts
         patterns = {
             "heater": ("termo", "energia_solar_termo", "termo_garantia_de_ducha"),
             "ev": ("coche_control_continuo", "trydan_alimentar_control"),
             "pool": ("terraza_depuradora", "terraza_control_de_enchufe"),
         }
         keys = patterns.get(load_id, ())
-        conflicts: list[dict[str, str]] = []
         for st in self.hass.states.async_all("automation"):
             if st.state != "on":
                 continue
