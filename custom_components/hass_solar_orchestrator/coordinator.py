@@ -1509,6 +1509,7 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
     async def async_save_settings(self, data: dict[str, Any]) -> None:
         """Save tariff, contracted power, ICP margin, and advanced settings (M13/M14)."""
         self._apply_settings(data)
+        self._hourly_plan_at = None  # replan now with the new settings
         self._record_blackbox("config", "Ajustes actualizados desde panel")
         await self.async_save_state()
         await self.async_request_refresh()
@@ -1786,6 +1787,8 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
             self._hourly_plan_at is not None
             and now - self._hourly_plan_at < timedelta(minutes=5)
             and self._hourly_plan_at.astimezone(tz).hour == local_now.hour
+            # A plan without data (e.g. first tick after a restart) is retried every tick.
+            and not (self.heater_plan is not None and self.heater_plan.status == "no_data")
         ):
             return
         # Mark the attempt first: a persistent planner error retries every 5 min, not per tick.

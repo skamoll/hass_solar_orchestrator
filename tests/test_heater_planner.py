@@ -84,16 +84,30 @@ def test_grid_heating_goes_to_cheapest_latest_hours_before_window() -> None:
     assert 1.6 < plan.grid_kwh < 2.4
 
 
-def test_solar_surplus_is_used_first_and_avoids_grid() -> None:
+def test_solar_first_with_grid_backup_only_after_the_sun() -> None:
     now = datetime(2026, 11, 30, 10, 0, tzinfo=TZ)
     surplus = {h: (2000.0 if 11 <= h.hour < 15 else 0.0) for h in _hours(now, 26)}
-    plan = _plan(
-        now, temp_c=25.0, surplus_w_by_hour=surplus, comfort_times=parse_comfort_times("20:00")
-    )
-    assert plan.status == STATUS_OK
-    assert plan.grid_kwh == 0
+    times = parse_comfort_times("20:00")
+    plan = _plan(now, temp_c=25.0, surplus_w_by_hour=surplus, comfort_times=times)
     assert plan.solar_kwh > 1.5
-    assert plan.windows[0].predicted_c >= 40.0
+    assert plan.windows[0].predicted_c >= 40.0  # expected (with sun)
+    assert plan.windows[0].met  # guaranteed even if the sun fails
+    sun_end = max(s.start for s in plan.steps if s.solar)
+    backup = [s for s in plan.steps if s.grid]
+    assert backup and all(s.start > sun_end for s in backup)  # sun gets its chance first
+
+
+def test_guarantee_holds_when_forecast_sun_is_too_late_to_matter() -> None:
+    # 15:15 with sun forecast 15:15-16:00 and a 45 °C need at 19:00 (water at 22 °C).
+    now = datetime(2026, 11, 30, 15, 17, tzinfo=TZ)
+    surplus = {h: (1500.0 if h.hour == 15 else 0.0) for h in _hours(now, 26)}
+    times = parse_comfort_times("LX 19:00@45")
+    plan = _plan(now, temp_c=22.0, surplus_w_by_hour=surplus, comfort_times=times)
+    w = plan.windows[0]
+    assert w.target_c == 45.0 and w.met
+    # Without any sun the backup alone reaches 45 °C by 19:00, so it must start by ~16:30.
+    first_backup = min(s.start for s in plan.steps if s.grid)
+    assert first_backup.hour <= 16
 
 
 def test_unknown_or_limited_hours_make_it_at_risk() -> None:
