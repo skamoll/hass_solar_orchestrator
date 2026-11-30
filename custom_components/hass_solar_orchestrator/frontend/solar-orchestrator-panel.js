@@ -354,6 +354,15 @@ class SolarOrchestratorPanel extends HTMLElement {
           background: rgba(15,23,42,0.75); border: 1px solid rgba(56,189,248,0.18);
           font-size: 12px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
         }
+        .comfort-form { display: flex; flex-direction: column; gap: 12px; margin-top: 8px; min-width: 0; }
+        .cf-check { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; }
+        .cf-row { display: grid; grid-template-columns: minmax(0, 1fr) 150px; gap: 10px; }
+        @media (max-width: 600px) { .cf-row { grid-template-columns: 1fr; } }
+        .cf-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; font-size: 12.5px; }
+        .cf-field label { font-weight: 600; }
+        .cf-field input[type="text"], .cf-field input[type="number"] { width: 100%; min-width: 0; box-sizing: border-box; }
+        .cf-field .btn { align-self: flex-start; }
+        .limit-box { min-width: 0; flex-wrap: wrap; }
         .limits-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; margin-top: 8px; }
         @media (max-width: 600px) { .limits-grid { grid-template-columns: 1fr; } }
         .limit-box {
@@ -950,22 +959,22 @@ class SolarOrchestratorPanel extends HTMLElement {
 
           <div class="card c6">
             <h3>🚿 Agua caliente garantizada <span class="help-tip" title="El orquestador decide cuándo encender el termo: primero con sol y, si no basta, con la red en las horas más baratas, para que el agua esté caliente a las horas indicadas.">?</span></h3>
-            <div class="limits-grid">
-              <div class="limit-box">
-                <label for="chk-comfort">Activar garantía</label>
-                <div class="inp-unit"><input id="chk-comfort" data-cfg="heater_comfort_enabled" type="checkbox"></div>
+            <div class="comfort-form">
+              <label class="cf-check"><input id="chk-comfort" data-cfg="heater_comfort_enabled" type="checkbox"> Activar garantía de agua caliente</label>
+              <div class="cf-field">
+                <label for="inp-comfort-schedule">Programación semanal (ayudante de HA)</label>
+                <input id="inp-comfort-schedule" data-cfg="heater_comfort_schedule" type="text" placeholder="schedule.agua_caliente">
+                <button type="button" class="btn" id="btn-edit-schedule">✏️ Editar la semana</button>
               </div>
-              <div class="limit-box">
-                <label for="inp-comfort-times">Horas de ducha</label>
-                <div class="inp-unit"><input id="inp-comfort-times" data-cfg="heater_comfort_times" type="text" placeholder="07:00, 20:00, LX 17:00@45" title="HH:MM separadas por comas. Días opcionales (L M X J V S D) y temperatura propia con @: «LX 17:00@45» = lunes y miércoles a las 17:00 a 45 °C." style="width:220px"></div>
-              </div>
-              <div class="limit-box">
-                <label for="inp-comfort-schedule">Programación semanal (HA)</label>
-                <div class="inp-unit"><input id="inp-comfort-schedule" data-cfg="heater_comfort_schedule" type="text" placeholder="schedule.agua_caliente" style="width:190px"><button class="btn" id="btn-edit-schedule" title="Abrir el editor visual de la semana">✏️ Editar semana</button></div>
-              </div>
-              <div class="limit-box">
-                <label for="inp-comfort-temp">Temperatura mínima</label>
-                <div class="inp-unit"><input id="inp-comfort-temp" data-cfg="heater_comfort_temp_c" type="number" min="30" max="65"><span class="muted">°C</span></div>
+              <div class="cf-row">
+                <div class="cf-field">
+                  <label for="inp-comfort-times">Horas de ducha (si no hay programación)</label>
+                  <input id="inp-comfort-times" data-cfg="heater_comfort_times" type="text" placeholder="07:00, 20:00, LX 19:00@45" title="HH:MM separadas por comas. Días opcionales (L M X J V S D) y temperatura propia con @: «LX 19:00@45» = lunes y miércoles a las 19:00 a 45 °C.">
+                </div>
+                <div class="cf-field cf-narrow">
+                  <label for="inp-comfort-temp">Temperatura mínima (°C)</label>
+                  <input id="inp-comfort-temp" data-cfg="heater_comfort_temp_c" type="number" min="30" max="65">
+                </div>
               </div>
             </div>
             <div class="muted" style="font-size:12px;margin-top:8px">Con una programación semanal de HA (Ajustes → Dispositivos → Ayudantes → Programación), cada bloque significa «agua caliente desde esa hora»; añade el dato <code>temperatura: 45</code> a un bloque para pedir más temperatura. Si está vacía se usan las «Horas de ducha». «Temp. objetivo termo» es el máximo hasta el que se llena con sol (batería térmica). Las automatizaciones de HA que encienden el termo deben desactivarse para no competir.</div>
@@ -1402,14 +1411,31 @@ class SolarOrchestratorPanel extends HTMLElement {
     q("hw-times").textContent = hw?.comfort_times ? `🗓️ Agua caliente (${src}): ${hw.comfort_times}` : "";
   }
 
+  _navigate(path) {
+    window.history.pushState(null, "", path);
+    window.dispatchEvent(new CustomEvent("location-changed", { detail: { replace: false } }));
+  }
+
   _openScheduleEditor() {
-    const entityId = (this._snapshot?.config?.heater_comfort_schedule || "").trim();
-    if (!entityId.startsWith("schedule.")) {
-      window.history.pushState(null, "", "/config/helpers");
-      window.dispatchEvent(new CustomEvent("location-changed"));
+    const inp = this.shadowRoot.getElementById("inp-comfort-schedule");
+    const entityId = ((inp && inp.value) || this._snapshot?.config?.heater_comfort_schedule || "").trim();
+    if (!entityId.startsWith("schedule.") || !this._hass?.states?.[entityId]) {
+      this._navigate("/config/helpers");
       return;
     }
-    this.dispatchEvent(new CustomEvent("hass-more-info", { detail: { entityId }, bubbles: true, composed: true }));
+    // Open HA's own dialog on its settings view (where the visual week editor lives).
+    const ev = new CustomEvent("hass-more-info", {
+      detail: { entityId, view: "settings" },
+      bubbles: true,
+      composed: true,
+    });
+    this.dispatchEvent(ev);
+    window.setTimeout(() => {
+      const root = document.querySelector("home-assistant")?.shadowRoot;
+      const dialog = root?.querySelector("ha-more-info-dialog");
+      const opened = dialog && (dialog._entityId === entityId || dialog.entityId === entityId || dialog.open);
+      if (!opened) this._navigate("/config/helpers");
+    }, 400);
   }
 
   _renderWeek(hw) {
