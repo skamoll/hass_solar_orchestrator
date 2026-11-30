@@ -349,6 +349,7 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
         self._heater = HeaterLearner()
         self.heater_plan: HeaterPlan | None = None
         self._schedule_specs: tuple[ComfortSpec, ...] = ()
+        self._schedule_raw: dict[str, Any] = {}
         self._schedule_at: datetime | None = None
         self._schedule_error: str | None = None
         # Hourly PV forecast from HA energy platforms (Forecast.Solar, Solcast, Open-Meteo…).
@@ -1943,6 +1944,7 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
         now = dt_util.utcnow()
         if not entity_id:
             self._schedule_specs, self._schedule_error = (), None
+            self._schedule_raw = {}
             return
         if (
             self._schedule_at is not None
@@ -1962,6 +1964,7 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
             return_response=True,
         )
         blocks = response.get(entity_id) if isinstance(response, dict) else None
+        self._schedule_raw = blocks if isinstance(blocks, dict) else {}
         self._schedule_specs = specs_from_schedule(blocks)
         self._schedule_error = None if self._schedule_specs else f"{entity_id} no tiene bloques."
 
@@ -2009,6 +2012,7 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
             "comfort_times": format_comfort_times(self._comfort_specs()),
             "comfort_source": self.config.heater_comfort_schedule or "texto",
             "comfort_schedule_error": self._schedule_error,
+            "comfort_schedule": self._schedule_raw,
             "comfort_temp_c": self.config.heater_comfort_temp_c,
             "plan": self.heater_plan.as_dict() if self.heater_plan else None,
             "learner": self._heater.as_dict(),
