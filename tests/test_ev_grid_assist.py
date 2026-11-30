@@ -710,6 +710,10 @@ def test_passing_clouds_are_bridged_with_default_guards() -> None:
     assert starts_off >= 6 and pauses_off >= 6
 
 
+@pytest.mark.skipif(
+    importlib.util.find_spec("homeassistant") is None,
+    reason="homeassistant package not installed",
+)
 async def test_options_form_defaults_pass_their_own_selectors() -> None:
     """Every default the options form shows must be submittable as-is.
 
