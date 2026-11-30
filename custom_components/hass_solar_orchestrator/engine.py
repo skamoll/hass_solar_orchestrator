@@ -11,6 +11,7 @@ from .const import (
     CLOUD_POCKET_DAILY_MAX_KWH,
     CLOUD_POCKET_EPISODE_MAX_KWH,
     CLOUD_POCKET_EPISODE_MAX_SECONDS,
+    EV_GRID_ASSIST_NOISE_TOLERANCE_W,
     FORBIDDEN_ENTITY_PATTERNS,
     HEATER_IDLE_ACTIVE_MIN_W,
     HEATER_IDLE_EXIT_W,
@@ -99,6 +100,152 @@ def compute_usable_surplus_w(snapshot: EnergySnapshot, config: OrchestratorConfi
         else 0.0
     )
     return export_w + battery_charge_reclaim_w + slack_w
+
+
+def _compute_ev_available_surplus_w(
+    snapshot: EnergySnapshot,
+    config: OrchestratorConfig,
+    ev_fresh: bool,
+) -> float:
+    """Compute EV-available solar surplus (W); battery discharge counts as import."""
+    if snapshot.grid_power_w is None:
+        return 0.0
+    export_w = -snapshot.grid_power_w
+    bat_w = snapshot.battery_power_w if snapshot.battery_power_w is not None else 0.0
+    soc = snapshot.battery_soc if snapshot.battery_soc is not None else 0.0
+    battery_fresh = True
+    if snapshot.battery_sample_time is not None:
+        bat_age_s = (snapshot.now - snapshot.battery_sample_time).total_seconds()
+        battery_fresh = 0.0 <= bat_age_s <= config.stale_timeout_seconds
+    battery_charge_reclaim_w = (
+        -bat_w if (bat_w < 0.0 and soc >= config.house_soc_floor and battery_fresh) else 0.0
+    )
+    battery_discharge_w = max(0.0, bat_w)
+    ev_power_now = snapshot.ev_power_w if (snapshot.ev_charging and ev_fresh) else 0.0
+    return ev_power_now + export_w + battery_charge_reclaim_w - battery_discharge_w
+
+
+def _update_ev_assist_metrics(
+    snapshot: EnergySnapshot,
+    config: OrchestratorConfig,
+    state: OrchestratorState,
+    *,
+    degraded: bool,
+    ev_fresh: bool,
+    ev_avail_surplus_w: float,
+) -> None:
+    """Update EV surplus EWMA, trend, daily Wh counters, and midnight rollover."""
+    day_key = snapshot.calendar_time.date().isoformat()
+    if state.ev_assist_last_day != day_key:
+        state.ev_assist_last_day = day_key
+        state.ev_grid_assist_today_wh = 0.0
+        state.ev_solar_today_wh = 0.0
+        state.ev_total_today_wh = 0.0
+        state.ev_extra_start_margin_amps = 0
+
+    if not snapshot.ev_connected or degraded or not ev_fresh:
+        state.ev_surplus_ewma_w = None
+        state.ev_surplus_ewma_at = None
+        state.ev_surplus_trend_w_per_min = 0.0
+        state.ev_grid_assist_low_since = None
+        state.ev_grid_assist_last_tick = None
+        if not snapshot.ev_connected:
+            state.ev_grid_assist_session_wh = 0.0
+        return
+
+    tau = max(1.0, float(config.ev_grid_assist_tau_seconds))
+    if state.ev_surplus_ewma_w is None or state.ev_surplus_ewma_at is None:
+        state.ev_surplus_ewma_w = ev_avail_surplus_w
+        state.ev_surplus_ewma_at = snapshot.now
+        state.ev_surplus_trend_w_per_min = 0.0
+    else:
+        dt = (snapshot.now - state.ev_surplus_ewma_at).total_seconds()
+        if dt > 0.0:
+            prev_ewma = state.ev_surplus_ewma_w
+            alpha = 1.0 - math.exp(-dt / tau)
+            new_ewma = prev_ewma + alpha * (ev_avail_surplus_w - prev_ewma)
+            inst_slope = ((new_ewma - prev_ewma) / dt) * 60.0
+            tau_trend = min(tau, 150.0)
+            alpha_trend = 1.0 - math.exp(-dt / tau_trend)
+            state.ev_surplus_ewma_w = new_ewma
+            state.ev_surplus_ewma_at = snapshot.now
+            state.ev_surplus_trend_w_per_min += alpha_trend * (
+                inst_slope - state.ev_surplus_trend_w_per_min
+            )
+
+    in_modulated = bool(snapshot.ev_mode and "minima" in snapshot.ev_mode.lower())
+    if not in_modulated:
+        state.ev_grid_assist_session_wh = 0.0
+        state.ev_grid_assist_low_since = None
+
+    if (
+        snapshot.ev_charging
+        and snapshot.ev_power_w > 0.0
+        and state.ev_grid_assist_last_tick is not None
+    ):
+        dt_wh = (snapshot.now - state.ev_grid_assist_last_tick).total_seconds()
+        if 0.0 < dt_wh <= max(120.0, config.stale_timeout_seconds * 4.0):
+            grid_imp_w = max(0.0, snapshot.grid_power_w or 0.0)
+            assist_w = min(snapshot.ev_power_w, grid_imp_w)
+            wh_total = snapshot.ev_power_w * (dt_wh / 3600.0)
+            wh_grid = assist_w * (dt_wh / 3600.0)
+            wh_solar = max(0.0, snapshot.ev_power_w - assist_w) * (dt_wh / 3600.0)
+            state.ev_total_today_wh += wh_total
+            state.ev_solar_today_wh += wh_solar
+            if config.mode == OperatingMode.AUTO_EV_MODULATED and in_modulated:
+                state.ev_grid_assist_today_wh += wh_grid
+                if config.ev_grid_assist_enabled:
+                    state.ev_grid_assist_session_wh += wh_grid
+    state.ev_grid_assist_last_tick = snapshot.now
+
+
+def _ev_grid_assist_block_reason(
+    snapshot: EnergySnapshot,
+    config: OrchestratorConfig,
+    state: OrchestratorState,
+    *,
+    degraded: bool,
+    ev_fresh: bool,
+    bat_discharge_w: float,
+) -> str | None:
+    """Return guard failure reason preventing EV grid assist, or None if allowed."""
+    if not config.ev_grid_assist_enabled:
+        return "disabled"
+    if degraded or not ev_fresh:
+        return "stale"
+    if bat_discharge_w > config.battery_discharge_shed_w:
+        return "battery"
+    if config.ev_grid_assist_block_p1:
+        if (
+            config.tariff_mode == "manual_20td"
+            and _manual_20td_period(snapshot.calendar_time) == "P1"
+        ):
+            return "p1"
+        if (
+            config.tariff_mode == "sensor"
+            and snapshot.tariff_period is not None
+            and snapshot.tariff_period.strip().upper() == "P1"
+        ):
+            return "p1"
+    if config.ev_grid_assist_max_price_eur is not None:
+        price = _effective_tariff_price(snapshot, config)
+        if price is not None and price > config.ev_grid_assist_max_price_eur:
+            return "price"
+    if (
+        config.ev_grid_assist_session_wh > 0.0
+        and state.ev_grid_assist_session_wh > config.ev_grid_assist_session_wh
+    ):
+        return "budget"
+    if snapshot.next_sunset is not None and config.ev_grid_assist_sunset_guard_minutes > 0:
+        secs_to_sunset = (snapshot.next_sunset - snapshot.now).total_seconds()
+        if 0.0 <= secs_to_sunset <= config.ev_grid_assist_sunset_guard_minutes * 60.0:
+            return "sunset"
+    if (
+        config.ev_grid_assist_falling_w_per_min > 0.0
+        and state.ev_surplus_trend_w_per_min < -config.ev_grid_assist_falling_w_per_min
+    ):
+        return "falling"
+    return None
 
 
 def _effective_heater_draw_w(
@@ -337,6 +484,17 @@ def _evaluate_storm_alert(snapshot: EnergySnapshot) -> bool:
     return bad_days >= 2
 
 
+def _manual_20td_period(calendar_time: datetime) -> str:
+    """Return Spanish 2.0TD tariff period ('P1', 'P2', or 'P3') for local civil time."""
+    hour = calendar_time.hour
+    weekday = calendar_time.weekday()
+    if weekday >= 5 or hour < 8:
+        return "P3"
+    if (10 <= hour < 14) or (18 <= hour < 22):
+        return "P1"
+    return "P2"
+
+
 def _effective_tariff_price(snapshot: EnergySnapshot, config: OrchestratorConfig) -> float | None:
     """Resolve current import tariff price in EUR/kWh, or None if unconfigured."""
     if config.tariff_mode == "conservative":
@@ -344,13 +502,12 @@ def _effective_tariff_price(snapshot: EnergySnapshot, config: OrchestratorConfig
     if config.tariff_mode == "sensor":
         return snapshot.tariff_price_eur
     if config.tariff_mode == "manual_20td":
-        hour = snapshot.calendar_time.hour
-        weekday = snapshot.calendar_time.weekday()
-        if weekday >= 5 or hour < 8:
-            return config.tariff_p3_eur
-        if (10 <= hour < 14) or (18 <= hour < 22):
-            return config.tariff_p1_eur
-        return config.tariff_p2_eur
+        period = _manual_20td_period(snapshot.calendar_time)
+        return {
+            "P1": config.tariff_p1_eur,
+            "P2": config.tariff_p2_eur,
+            "P3": config.tariff_p3_eur,
+        }[period]
     return config.tariff_p1_eur
 
 
@@ -624,6 +781,15 @@ def evaluate(
     raw_surplus_w = compute_usable_surplus_w(snapshot, config)
     usable_surplus_w = raw_surplus_w - max(0.0, state.virtual_reserved_w)
     voltage_v = compute_voltage(snapshot, config)
+    ev_avail_surplus_w = _compute_ev_available_surplus_w(snapshot, config, ev_fresh)
+    _update_ev_assist_metrics(
+        snapshot,
+        config,
+        state,
+        degraded=degraded,
+        ev_fresh=ev_fresh,
+        ev_avail_surplus_w=ev_avail_surplus_w,
+    )
     ev_budget_w = usable_surplus_w + (
         snapshot.ev_power_w if (snapshot.ev_charging and ev_fresh) else 0.0
     )
@@ -743,6 +909,13 @@ def evaluate(
         state.last_ev_command_at = snapshot.now
         if started:
             state.ev_started_at = snapshot.now
+            if config.ev_grid_assist_enabled:
+                cutoff = snapshot.now - timedelta(hours=1)
+                recent = [t for t in state.ev_start_timestamps if t >= cutoff]
+                recent.append(snapshot.now)
+                state.ev_start_timestamps = recent
+                if len(recent) > config.ev_grid_assist_max_starts_per_hour:
+                    state.ev_extra_start_margin_amps = 1
         if stopped:
             state.ev_stopped_at = snapshot.now
 
@@ -983,6 +1156,9 @@ def evaluate(
             else:
                 reasons.append("ev_stale_safe_hold")
 
+    ev_grid_assist_w = 0.0
+    ev_grid_assist_status = "disabled" if not config.ev_grid_assist_enabled else "standby"
+
     if effective_mode == OperatingMode.MANUAL_TOTAL:
         reasons.append("manual_total_active_zero_commands")
     elif effective_mode == OperatingMode.PAUSED:
@@ -1193,47 +1369,168 @@ def evaluate(
             reasons.append("trydan_local_fv_exclusivo")
         elif is_modulated_mode:
             emergency_import = grid_import_w >= config.emergency_import_w or icp_low
+            min_run_elapsed = (
+                state.ev_started_at is None
+                or (snapshot.now - state.ev_started_at).total_seconds() >= config.ev_min_run_seconds
+            )
+
+            def _ev_pause_to_mode_3(reason_cmd: str, reason_plan: str) -> None:
+                nonlocal rec_ev_amps
+                if min_run_elapsed or emergency_import:
+                    rec_ev_amps = config.ev_min_amps
+                    _emit(
+                        LoadAction(
+                            target="ev_min_amps",
+                            action="set",
+                            value=config.ev_min_amps,
+                            reason=reason_cmd,
+                        )
+                    )
+                    _emit(
+                        LoadAction(
+                            target="ev_mode",
+                            action="set",
+                            value=TRYDAN_MODE_SOLAR_ONLY,
+                            reason=reason_cmd,
+                        )
+                    )
+                    _mark_decrease("ev")
+                    _ev_cmd_mark(stopped=True)
+                    reasons.append(reason_plan)
+                else:
+                    rec_ev_amps = config.ev_min_amps
+                    reasons.append("ev_hold_min_run_6a")
+
+            def _ev_safety_import_reduce(import_w: float) -> None:
+                nonlocal rec_ev_amps
+                if not (settle_ok or emergency_import):
+                    reasons.append("ev_waiting_settle_before_drop")
+                    return
+                excess_w = max(import_w, abs(icp_headroom_w or 0.0) if icp_low else 0.0)
+                drop_a = max(1, math.ceil(excess_w / voltage_v))
+                next_a = snapshot.ev_min_amps_a - drop_a
+                if next_a < config.ev_min_amps:
+                    _ev_pause_to_mode_3("safety_drop_below_min", "ev_safety_paused_to_mode_3")
+                else:
+                    rec_ev_amps = next_a
+                    _emit(
+                        LoadAction(
+                            target="ev_min_amps",
+                            action="set",
+                            value=next_a,
+                            reason="safety_import_reduction",
+                        )
+                    )
+                    _mark_decrease("ev")
+                    _ev_cmd_mark()
+                    reasons.append(f"ev_safety_step_down:{next_a}A")
+
             if ev_ext_paused:
                 reasons.append("ev_external_override_paused")
             elif not ev_wants_solar:
                 reasons.append("ev_not_connected_or_full")
                 _ensure_trydan_safe("ev_idle_or_full")
-            elif (grid_import_w > config.import_shed_threshold_w or icp_low) and in_modulated:
-                if settle_ok or emergency_import:
-                    excess_w = max(grid_import_w, abs(icp_headroom_w or 0.0) if icp_low else 0.0)
-                    drop_a = max(1, math.ceil(excess_w / voltage_v))
-                    next_a = snapshot.ev_min_amps_a - drop_a
-                    min_run_elapsed = (
-                        state.ev_started_at is None
-                        or (snapshot.now - state.ev_started_at).total_seconds()
-                        >= config.ev_min_run_seconds
+            elif not ev_fresh:
+                if (grid_import_w > config.import_shed_threshold_w or icp_low) and in_modulated:
+                    _ev_safety_import_reduce(grid_import_w)
+                else:
+                    _handle_stale_ev_fallback(in_modulated)
+            elif not in_modulated:
+                stop_elapsed = (
+                    state.ev_stopped_at is None
+                    or (snapshot.now - state.ev_stopped_at).total_seconds()
+                    >= config.ev_min_stop_seconds
+                )
+                if stop_elapsed:
+                    ev_increase_kind = "start"
+            elif emergency_import:
+                _ev_safety_import_reduce(grid_import_w)
+            elif config.ev_grid_assist_enabled:
+                p_min_w = config.ev_min_amps * voltage_v
+                keep_threshold_w = p_min_w * (1.0 - config.ev_grid_assist_max_fraction)
+                ewma_w = (
+                    state.ev_surplus_ewma_w
+                    if state.ev_surplus_ewma_w is not None
+                    else ev_avail_surplus_w
+                )
+                if ewma_w < keep_threshold_w:
+                    if state.ev_grid_assist_low_since is None:
+                        state.ev_grid_assist_low_since = snapshot.now
+                else:
+                    state.ev_grid_assist_low_since = None
+                low_avg_expired = (
+                    state.ev_grid_assist_low_since is not None
+                    and (snapshot.now - state.ev_grid_assist_low_since).total_seconds()
+                    >= config.ev_grid_assist_stop_after_seconds
+                )
+                assist_block = _ev_grid_assist_block_reason(
+                    snapshot,
+                    config,
+                    state,
+                    degraded=degraded,
+                    ev_fresh=ev_fresh,
+                    bat_discharge_w=bat_discharge_w,
+                )
+                effective_import_w = grid_import_w + bat_discharge_w
+                max_assist_w = p_min_w * config.ev_grid_assist_max_fraction
+                assist_import_limit_w = max(
+                    config.import_shed_threshold_w,
+                    max_assist_w + EV_GRID_ASSIST_NOISE_TOLERANCE_W,
+                )
+
+                if assist_block is not None:
+                    ev_grid_assist_status = f"blocked:{assist_block}"
+                    if (
+                        grid_import_w > config.import_shed_threshold_w
+                        or bat_discharge_w > config.battery_discharge_shed_w
+                    ):
+                        reasons.append(f"ev_grid_assist_blocked:{assist_block}")
+                        _ev_safety_import_reduce(max(grid_import_w, bat_discharge_w))
+                    else:
+                        ev_increase_kind = "step_up"
+                elif low_avg_expired:
+                    ev_grid_assist_status = "stopped_low_avg"
+                    if settle_ok:
+                        _ev_pause_to_mode_3(
+                            "ev_grid_assist_stop_low_avg", "ev_grid_assist_stop_low_avg"
+                        )
+                    else:
+                        reasons.append("ev_waiting_settle_before_drop")
+                elif effective_import_w > assist_import_limit_w:
+                    reclaimable_to_min_w = max(
+                        0.0, (snapshot.ev_min_amps_a - config.ev_min_amps) * voltage_v
                     )
-                    if next_a < config.ev_min_amps:
-                        if min_run_elapsed or emergency_import:
-                            rec_ev_amps = config.ev_min_amps
+                    if (
+                        snapshot.ev_min_amps_a > config.ev_min_amps
+                        and ewma_w >= keep_threshold_w
+                        and (effective_import_w - reclaimable_to_min_w) <= assist_import_limit_w
+                    ):
+                        if settle_ok:
+                            drop_a = max(1, math.ceil(effective_import_w / voltage_v))
+                            next_a = max(config.ev_min_amps, snapshot.ev_min_amps_a - drop_a)
+                            rec_ev_amps = next_a
                             _emit(
                                 LoadAction(
                                     target="ev_min_amps",
                                     action="set",
-                                    value=config.ev_min_amps,
-                                    reason="safety_drop_below_min",
-                                )
-                            )
-                            _emit(
-                                LoadAction(
-                                    target="ev_mode",
-                                    action="set",
-                                    value=TRYDAN_MODE_SOLAR_ONLY,
-                                    reason="safety_drop_below_min",
+                                    value=next_a,
+                                    reason="safety_import_reduction",
                                 )
                             )
                             _mark_decrease("ev")
-                            _ev_cmd_mark(stopped=True)
-                            reasons.append("ev_safety_paused_to_mode_3")
+                            _ev_cmd_mark()
+                            reasons.append(f"ev_safety_step_down:{next_a}A")
                         else:
-                            rec_ev_amps = config.ev_min_amps
-                            reasons.append("ev_hold_min_run_6a")
+                            reasons.append("ev_waiting_settle_before_drop")
                     else:
+                        _ev_safety_import_reduce(effective_import_w)
+                elif (
+                    snapshot.ev_min_amps_a > config.ev_min_amps
+                    and grid_import_w > config.import_shed_threshold_w
+                ):
+                    if settle_ok:
+                        drop_a = max(1, math.ceil(grid_import_w / voltage_v))
+                        next_a = max(config.ev_min_amps, snapshot.ev_min_amps_a - drop_a)
                         rec_ev_amps = next_a
                         _emit(
                             LoadAction(
@@ -1246,18 +1543,21 @@ def evaluate(
                         _mark_decrease("ev")
                         _ev_cmd_mark()
                         reasons.append(f"ev_safety_step_down:{next_a}A")
+                    else:
+                        reasons.append("ev_waiting_settle_before_drop")
                 else:
-                    reasons.append("ev_waiting_settle_before_drop")
-            elif not ev_fresh:
-                _handle_stale_ev_fallback(in_modulated)
-            elif not in_modulated:
-                stop_elapsed = (
-                    state.ev_stopped_at is None
-                    or (snapshot.now - state.ev_stopped_at).total_seconds()
-                    >= config.ev_min_stop_seconds
-                )
-                if stop_elapsed:
-                    ev_increase_kind = "start"
+                    if grid_import_w > 0.0 and snapshot.ev_charging:
+                        ev_grid_assist_w = round(min(snapshot.ev_power_w, grid_import_w), 1)
+                    if ev_grid_assist_w > 0.0 or ewma_w < p_min_w:
+                        ev_grid_assist_status = "active"
+                        reasons.append(f"ev_grid_assist:{round(ev_grid_assist_w)}W")
+                    else:
+                        ev_grid_assist_status = "standby"
+                    if grid_import_w <= config.import_shed_threshold_w:
+                        ev_increase_kind = "step_up"
+            elif grid_import_w > config.import_shed_threshold_w or icp_low:
+                reasons.append("ev_grid_assist_blocked:disabled")
+                _ev_safety_import_reduce(grid_import_w)
             else:
                 ev_increase_kind = "step_up"
 
@@ -1437,6 +1737,7 @@ def evaluate(
             auto_w, victims = _reclaim_from_lower("ev")
             ev_spare_w = ev_budget_w - float(tick["granted_w"])
             if ev_increase_kind == "start":
+                extra_a = state.ev_extra_start_margin_amps if config.ev_grid_assist_enabled else 0
                 start_a = min(
                     config.ev_max_amps,
                     max(config.ev_min_amps, math.floor(ev_spare_w / voltage_v)),
@@ -1446,7 +1747,7 @@ def evaluate(
                     "own": ev_spare_w,
                     "auto": auto_w,
                     "victims": victims,
-                    "req": config.ev_start_amps * voltage_v + config.step_up_margin_w,
+                    "req": (config.ev_start_amps + extra_a) * voltage_v + config.step_up_margin_w,
                     "delta": start_a * voltage_v,
                     "amps": start_a,
                 }
@@ -1792,13 +2093,28 @@ def evaluate(
         ),
     )
 
+    ev_why = (
+        "Modo Sombra: proponiendo sin actuar."
+        if not _is_load_active("ev")
+        else (
+            f"VE {rec_ev_amps} A · Apoyo red {round(ev_grid_assist_w)} W "
+            f"(EWMA {round(state.ev_surplus_ewma_w or 0.0)} W)."
+            if ev_grid_assist_status == "active"
+            else (
+                f"VE {rec_ev_amps} A · Apoyo red bloqueado "
+                f"({ev_grid_assist_status.split(':', 1)[1]})."
+                if ev_grid_assist_status.startswith("blocked:")
+                else (
+                    f"VE {rec_ev_amps} A · Parado por media solar baja."
+                    if ev_grid_assist_status == "stopped_low_avg"
+                    else f"VE {rec_ev_amps} A (suelo batería {int(config.house_soc_floor)}%)."
+                )
+            )
+        )
+    )
     why_by_device = {
         "house": "Prioridad #1 inamovible: el consumo doméstico nunca se recorta.",
-        "ev": (
-            "Modo Sombra: proponiendo sin actuar."
-            if not _is_load_active("ev")
-            else f"VE {rec_ev_amps} A (suelo batería {int(config.house_soc_floor)}%)."
-        ),
+        "ev": ev_why,
         "heater": flex_loads[0].reason,
         "pool": flex_loads[1].reason,
     }
@@ -1824,9 +2140,19 @@ def evaluate(
         if pool_in_season
         else "Pool out_of_season"
     )
+    assist_summary = (
+        f" | Assist {round(ev_grid_assist_w)} W"
+        if ev_grid_assist_status == "active"
+        else (
+            f" | Assist {ev_grid_assist_status}"
+            if ev_grid_assist_status.startswith("blocked:")
+            or ev_grid_assist_status == "stopped_low_avg"
+            else ""
+        )
+    )
     summary = (
         f"{mode_prefix}: surplus {round(usable_surplus_w)} W | "
-        f"EV {rec_ev_amps} A | "
+        f"EV {rec_ev_amps} A{assist_summary} | "
         f"Heater {'on' if rec_heater_on else 'off'} ({round(heater_draw)} W) | "
         f"{pool_summary}"
     )
@@ -1856,6 +2182,12 @@ def evaluate(
         dict(config.load_modes)
         if config.load_modes is not None
         else {"pool": "active", "heater": "active", "ev": "active"}
+    )
+
+    ev_solar_fraction_pct = (
+        round(100.0 * state.ev_solar_today_wh / state.ev_total_today_wh, 1)
+        if state.ev_total_today_wh > 0.0
+        else None
     )
 
     return (
@@ -1905,6 +2237,18 @@ def evaluate(
             cloud_pocket_episode_kwh=state.cloud_pocket_episode_kwh,
             load_modes=effective_load_modes,
             pool_in_season=pool_in_season,
+            ev_grid_assist_w=ev_grid_assist_w,
+            ev_surplus_ewma_w=(
+                round(state.ev_surplus_ewma_w, 1) if state.ev_surplus_ewma_w is not None else None
+            ),
+            ev_surplus_trend_w_per_min=round(state.ev_surplus_trend_w_per_min, 1),
+            ev_grid_assist_session_wh=round(state.ev_grid_assist_session_wh, 1),
+            ev_grid_assist_today_wh=round(state.ev_grid_assist_today_wh, 1),
+            ev_solar_fraction_today_pct=ev_solar_fraction_pct,
+            ev_extra_start_margin_amps=(
+                state.ev_extra_start_margin_amps if config.ev_grid_assist_enabled else 0
+            ),
+            ev_grid_assist_status=ev_grid_assist_status,
         ),
         state,
     )

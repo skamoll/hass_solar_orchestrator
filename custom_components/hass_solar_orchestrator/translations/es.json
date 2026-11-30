@@ -28,6 +28,7 @@
           "pool_switch_entity": "Interruptor de la depuradora",
           "pool_power_entity": "Sensor de potencia medida de la depuradora (W)",
           "tariff_price_entity": "Precio de compra actual (EUR/kWh)",
+          "solar_hourly_forecast_entities": "Sensores de previsión solar horaria (Solcast, Open-Meteo…: hoy + mañana)",
           "solar_forecast_entity": "Previsión solar de mañana (kWh)",
           "heater_flow_entity": "Caudal de agua caliente (L/min)",
           "heater_daily_water_entity": "Consumo diario de agua caliente (L)",
@@ -63,6 +64,7 @@
           "pool_switch_entity": "Interruptor de la depuradora",
           "pool_power_entity": "Sensor de potencia medida de la depuradora (W)",
           "tariff_price_entity": "Precio de compra actual (EUR/kWh)",
+          "solar_hourly_forecast_entities": "Sensores de previsión solar horaria (Solcast, Open-Meteo…: hoy + mañana)",
           "solar_forecast_entity": "Previsión solar de mañana (kWh)",
           "heater_flow_entity": "Caudal de agua caliente (L/min)",
           "heater_daily_water_entity": "Consumo diario de agua caliente (L)",
@@ -88,12 +90,25 @@
           "import_shed_threshold_w": "Umbral de importación para reducir carga VE (W)",
           "pool_season_enabled": "Limitar depuradora por temporada",
           "pool_season_start": "Inicio de temporada (MM-DD)",
-          "pool_season_end": "Fin de temporada (MM-DD)"
+          "pool_season_end": "Fin de temporada (MM-DD)",
+          "ev_grid_assist_enabled": "Activar apoyo de red VE",
+          "ev_grid_assist_max_fraction": "Fracción máxima de apoyo de red sobre mínimo VE (0–0,5)",
+          "ev_grid_assist_tau_seconds": "Constante temporal EWMA excedente VE (segundos)",
+          "ev_grid_assist_stop_after_seconds": "Parar apoyo VE tras media baja (segundos)",
+          "ev_grid_assist_session_wh": "Límite de energía apoyo VE por sesión (Wh, 0 = sin límite)",
+          "ev_grid_assist_block_p1": "Bloquear apoyo de red VE en periodo P1",
+          "ev_battery_kwh": "Capacidad de la batería del VE",
+          "ev_grid_assist_max_price_eur": "Precio máximo de tarifa para apoyo VE (EUR/kWh, 0 = sin límite)",
+          "ev_grid_assist_falling_w_per_min": "Umbral de caída de producción solar (W/min, 0 = desactivado)",
+          "ev_grid_assist_sunset_guard_minutes": "Margen de seguridad antes del ocaso (minutos)",
+          "ev_grid_assist_max_starts_per_hour": "Máximo arranques VE por hora antes de subir margen"
         }
       }
     },
     "error": {
-      "invalid_month_day": "Usa el formato MM-DD con una fecha válida (p. ej. 05-01)."
+      "invalid_month_day": "Usa el formato MM-DD con una fecha válida (p. ej. 05-01).",
+      "invalid_number": "Introduce un número válido.",
+      "out_of_range": "El valor está fuera del rango permitido."
     }
   },
   "issues": {
@@ -108,6 +123,11 @@
       "usable_surplus": { "name": "Excedente solar utilizable" },
       "ev_budget": { "name": "Presupuesto potencia VE" },
       "recommended_ev_amps": { "name": "Intensidad VE recomendada" },
+      "ev_grid_assist_power": { "name": "Apoyo de red VE" },
+      "ev_grid_assist_energy_today": { "name": "Energía de red VE hoy" },
+      "ev_hourly_plan": { "name": "Plan horario VE (sombra)" },
+      "ev_plan_grid_energy": { "name": "Energía de red prevista VE" },
+      "ev_solar_fraction_today": { "name": "Fracción solar carga VE hoy" },
       "pool_minutes_today": { "name": "Tiempo depuradora hoy" },
       "telemetry_source": { "name": "Fuente de telemetría" },
       "traffic_light": { "name": "Semáforo global" },

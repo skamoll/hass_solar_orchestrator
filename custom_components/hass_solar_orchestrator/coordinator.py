@@ -33,9 +33,20 @@ from .const import (
     CONF_CLOUD_GRID_POWER_ENTITY,
     CONF_CLOUD_PV_POWER_ENTITY,
     CONF_CONTRACTED_POWER_W,
+    CONF_EV_BATTERY_KWH,
     CONF_EV_CHARGING_ENTITY,
     CONF_EV_CONNECTED_ENTITY,
     CONF_EV_CURRENT_ENTITY,
+    CONF_EV_GRID_ASSIST_BLOCK_P1,
+    CONF_EV_GRID_ASSIST_ENABLED,
+    CONF_EV_GRID_ASSIST_FALLING_W_PER_MIN,
+    CONF_EV_GRID_ASSIST_MAX_FRACTION,
+    CONF_EV_GRID_ASSIST_MAX_PRICE_EUR,
+    CONF_EV_GRID_ASSIST_MAX_STARTS_PER_HOUR,
+    CONF_EV_GRID_ASSIST_SESSION_WH,
+    CONF_EV_GRID_ASSIST_STOP_AFTER_SECONDS,
+    CONF_EV_GRID_ASSIST_SUNSET_GUARD_MINUTES,
+    CONF_EV_GRID_ASSIST_TAU_SECONDS,
     CONF_EV_MAX_AMPS,
     CONF_EV_MIN_AMPS,
     CONF_EV_MIN_CURRENT_ENTITY,
@@ -66,6 +77,7 @@ from .const import (
     CONF_POOL_SWITCH_ENTITY,
     CONF_SETTLING_LOCK_SECONDS,
     CONF_SOLAR_FORECAST_ENTITY,
+    CONF_SOLAR_HOURLY_FORECAST_ENTITIES,
     CONF_SOLAR_POWER_ENTITY,
     CONF_STALE_TIMEOUT_SECONDS,
     CONF_TARIFF_PRICE_ENTITY,
@@ -73,6 +85,16 @@ from .const import (
     DEFAULT_BATTERY_SLACK_W,
     DEFAULT_BOOT_GRACE_SECONDS,
     DEFAULT_CONTRACTED_POWER_W,
+    DEFAULT_EV_BATTERY_KWH,
+    DEFAULT_EV_GRID_ASSIST_BLOCK_P1,
+    DEFAULT_EV_GRID_ASSIST_ENABLED,
+    DEFAULT_EV_GRID_ASSIST_FALLING_W_PER_MIN,
+    DEFAULT_EV_GRID_ASSIST_MAX_FRACTION,
+    DEFAULT_EV_GRID_ASSIST_MAX_STARTS_PER_HOUR,
+    DEFAULT_EV_GRID_ASSIST_SESSION_WH,
+    DEFAULT_EV_GRID_ASSIST_STOP_AFTER_SECONDS,
+    DEFAULT_EV_GRID_ASSIST_SUNSET_GUARD_MINUTES,
+    DEFAULT_EV_GRID_ASSIST_TAU_SECONDS,
     DEFAULT_EV_MAX_AMPS,
     DEFAULT_EV_MIN_AMPS,
     DEFAULT_EV_START_AMPS,
@@ -118,6 +140,17 @@ from .models import (
     is_pool_in_season,
     is_valid_month_day,
 )
+from .planner import (
+    BaseLoadLearner,
+    HourlyPlan,
+    HourOutcome,
+    ShadowTracker,
+    build_ev_hourly_plan,
+    parse_price_series,
+    parse_pv_forecast,
+    price_unit_factor,
+    resolve_deadline,
+)
 
 _LOGGER = logging.getLogger(__name__)
 STORAGE_VERSION = 1
@@ -152,6 +185,9 @@ _PAST_TIMESTAMP_STATE_FIELDS: tuple[str, ...] = (
     "ev_at_home_since",
     "cloud_pocket_episode_started_at",
     "cloud_pocket_last_tick",
+    "ev_surplus_ewma_at",
+    "ev_grid_assist_low_since",
+    "ev_grid_assist_last_tick",
 )
 
 # Future-expiration (*_until) timestamps in OrchestratorState: persisted across
@@ -254,6 +290,11 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
         self._weather_last_error: str | None = None
         self._weather_last_error_at: datetime | None = None
         self._active_conflicts: list[dict[str, Any]] = []
+        # Read-only hourly planner (shadow): never feeds actuators.
+        self.hourly_plan: HourlyPlan | None = None
+        self._hourly_plan_at: datetime | None = None
+        self._base_load = BaseLoadLearner()
+        self._shadow = ShadowTracker()
         if self.config.load_modes is None:
             self.config.load_modes = {"pool": "observing", "heater": "observing", "ev": "observing"}
 
@@ -308,6 +349,51 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
             boot_grace_seconds=int(opts.get(CONF_BOOT_GRACE_SECONDS, DEFAULT_BOOT_GRACE_SECONDS)),
             settling_lock_seconds=int(
                 opts.get(CONF_SETTLING_LOCK_SECONDS, DEFAULT_SETTLING_LOCK_SECONDS)
+            ),
+            ev_grid_assist_enabled=bool(
+                opts.get(CONF_EV_GRID_ASSIST_ENABLED, DEFAULT_EV_GRID_ASSIST_ENABLED)
+            ),
+            ev_grid_assist_max_fraction=float(
+                opts.get(CONF_EV_GRID_ASSIST_MAX_FRACTION, DEFAULT_EV_GRID_ASSIST_MAX_FRACTION)
+            ),
+            ev_grid_assist_tau_seconds=int(
+                opts.get(CONF_EV_GRID_ASSIST_TAU_SECONDS, DEFAULT_EV_GRID_ASSIST_TAU_SECONDS)
+            ),
+            ev_grid_assist_stop_after_seconds=int(
+                opts.get(
+                    CONF_EV_GRID_ASSIST_STOP_AFTER_SECONDS,
+                    DEFAULT_EV_GRID_ASSIST_STOP_AFTER_SECONDS,
+                )
+            ),
+            ev_grid_assist_session_wh=float(
+                opts.get(CONF_EV_GRID_ASSIST_SESSION_WH, DEFAULT_EV_GRID_ASSIST_SESSION_WH)
+            ),
+            ev_grid_assist_block_p1=bool(
+                opts.get(CONF_EV_GRID_ASSIST_BLOCK_P1, DEFAULT_EV_GRID_ASSIST_BLOCK_P1)
+            ),
+            ev_grid_assist_max_price_eur=(
+                float(opts[CONF_EV_GRID_ASSIST_MAX_PRICE_EUR])
+                if opts.get(CONF_EV_GRID_ASSIST_MAX_PRICE_EUR) is not None
+                and float(opts[CONF_EV_GRID_ASSIST_MAX_PRICE_EUR]) > 0.0
+                else None
+            ),
+            ev_grid_assist_falling_w_per_min=float(
+                opts.get(
+                    CONF_EV_GRID_ASSIST_FALLING_W_PER_MIN,
+                    DEFAULT_EV_GRID_ASSIST_FALLING_W_PER_MIN,
+                )
+            ),
+            ev_grid_assist_sunset_guard_minutes=int(
+                opts.get(
+                    CONF_EV_GRID_ASSIST_SUNSET_GUARD_MINUTES,
+                    DEFAULT_EV_GRID_ASSIST_SUNSET_GUARD_MINUTES,
+                )
+            ),
+            ev_grid_assist_max_starts_per_hour=int(
+                opts.get(
+                    CONF_EV_GRID_ASSIST_MAX_STARTS_PER_HOUR,
+                    DEFAULT_EV_GRID_ASSIST_MAX_STARTS_PER_HOUR,
+                )
             ),
         )
 
@@ -418,6 +504,15 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
         for key in _UNTIL_TIMESTAMP_STATE_FIELDS:
             restored_timestamps[key] = _parse_dt(raw.get(key))
 
+        raw_ev_starts = raw.get("ev_start_timestamps")
+        ev_start_timestamps: list[datetime] = []
+        if isinstance(raw_ev_starts, list):
+            cutoff = now - timedelta(hours=1)
+            for item in raw_ev_starts:
+                dt_val = _parse_dt(item)
+                if dt_val is not None and cutoff <= dt_val <= now:
+                    ev_start_timestamps.append(dt_val)
+
         self.runtime_state = OrchestratorState(
             started_at=now,
             heater_solar_owned=raw.get("heater_solar_owned") is True,
@@ -442,6 +537,15 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
             handoff_waiting_for_off=raw.get("handoff_waiting_for_off")
             if raw.get("handoff_waiting_for_off") in ("pool", "heater")
             else None,
+            ev_surplus_ewma_w=_finite_float(raw.get("ev_surplus_ewma_w")),
+            ev_surplus_trend_w_per_min=_finite_float(raw.get("ev_surplus_trend_w_per_min")) or 0.0,
+            ev_grid_assist_session_wh=_finite_float(raw.get("ev_grid_assist_session_wh")) or 0.0,
+            ev_grid_assist_today_wh=_finite_float(raw.get("ev_grid_assist_today_wh")) or 0.0,
+            ev_solar_today_wh=_finite_float(raw.get("ev_solar_today_wh")) or 0.0,
+            ev_total_today_wh=_finite_float(raw.get("ev_total_today_wh")) or 0.0,
+            ev_assist_last_day=raw.get("ev_assist_last_day"),
+            ev_start_timestamps=ev_start_timestamps,
+            ev_extra_start_margin_amps=int(raw.get("ev_extra_start_margin_amps") or 0),
             **restored_timestamps,
         )
         self._expected_heater_on = (
@@ -452,6 +556,16 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
         self._expected_pool_on = (
             raw.get("expected_pool_on") if isinstance(raw.get("expected_pool_on"), bool) else None
         )
+        base_load = raw.get("planner_base_load_w")
+        if isinstance(base_load, dict):
+            self._base_load = BaseLoadLearner(initial=base_load)
+        shadow_hist = raw.get("planner_shadow_history")
+        if isinstance(shadow_hist, list):
+            self._shadow.history = [
+                o
+                for o in (HourOutcome.from_dict(x) for x in shadow_hist if isinstance(x, dict))
+                if o is not None
+            ][-self._shadow.max_history :]
         history = raw.get("blackbox")
         for item in reversed(history[:MAX_BLACKBOX_ENTRIES] if isinstance(history, list) else []):
             if isinstance(item, dict):
@@ -532,7 +646,22 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
         }
         payload["heater_seen_active_draw"] = self.runtime_state.heater_seen_active_draw
         payload["handoff_waiting_for_off"] = self.runtime_state.handoff_waiting_for_off
+        payload["ev_surplus_ewma_w"] = self.runtime_state.ev_surplus_ewma_w
+        payload["ev_surplus_trend_w_per_min"] = self.runtime_state.ev_surplus_trend_w_per_min
+        payload["ev_grid_assist_session_wh"] = round(
+            self.runtime_state.ev_grid_assist_session_wh, 2
+        )
+        payload["ev_grid_assist_today_wh"] = round(self.runtime_state.ev_grid_assist_today_wh, 2)
+        payload["ev_solar_today_wh"] = round(self.runtime_state.ev_solar_today_wh, 2)
+        payload["ev_total_today_wh"] = round(self.runtime_state.ev_total_today_wh, 2)
+        payload["ev_assist_last_day"] = self.runtime_state.ev_assist_last_day
+        payload["ev_start_timestamps"] = [
+            t.isoformat() for t in self.runtime_state.ev_start_timestamps
+        ]
+        payload["ev_extra_start_margin_amps"] = self.runtime_state.ev_extra_start_margin_amps
         payload["mode_before_boost"] = self._mode_before_boost
+        payload["planner_base_load_w"] = self._base_load.as_dict()
+        payload["planner_shadow_history"] = [o.as_dict() for o in self._shadow.history]
         payload["expected_heater_on"] = self._expected_heater_on
         payload["expected_pool_on"] = self._expected_pool_on
         for load in ("heater", "pool"):
@@ -633,7 +762,19 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
 
         ev_min_raw = self._read_float(data.get(CONF_EV_MIN_CURRENT_ENTITY))
         ev_power_w, ev_ts = self._read_float_w(data.get(CONF_EV_POWER_ENTITY))
-        tariff_price = self._read_float(data.get(CONF_TARIFF_PRICE_ENTITY))
+        tariff_entity = data.get(CONF_TARIFF_PRICE_ENTITY)
+        tariff_price = self._read_float(tariff_entity)
+        tariff_period: str | None = None
+        if tariff_entity:
+            t_st = self.hass.states.get(tariff_entity)
+            if t_st is not None:
+                raw_period = t_st.attributes.get("period") or t_st.attributes.get("tariff_period")
+                if isinstance(raw_period, str) and raw_period.strip():
+                    tariff_period = raw_period.strip()
+        sun_st = self.hass.states.get("sun.sun")
+        next_sunset: datetime | None = None
+        if sun_st is not None:
+            next_sunset = _parse_dt(sun_st.attributes.get("next_setting"))
         solar_forecast_tomorrow = self._read_float(
             data.get(CONF_SOLAR_FORECAST_ENTITY) or "sensor.sem_forecast_tomorrow_kwh"
         )
@@ -693,6 +834,8 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
             pool_on=self._read_bool(data.get(CONF_POOL_SWITCH_ENTITY)),
             pool_power_w=self._read_float_w(data.get(CONF_POOL_POWER_ENTITY))[0],
             tariff_price_eur=tariff_price,
+            tariff_period=tariff_period,
+            next_sunset=next_sunset,
             solar_forecast_tomorrow_kwh=solar_forecast_tomorrow,
             weather_daily_forecast=(
                 tuple(self._weather_cache) if self._weather_cache_is_valid(now) else ()
@@ -1074,6 +1217,12 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
             if self._degraded_since is not None:
                 self._degraded_since = None
                 ir.async_delete_issue(self.hass, DOMAIN, issue_id)
+
+        try:
+            self._update_hourly_plan(snapshot)
+        except Exception:
+            # The planner is advisory: a bug there must never disturb the control loop.
+            _LOGGER.exception("Hourly planner failed; control loop unaffected")
 
         if plan.actions:
             await self._async_execute_actions(plan.actions, commit_action)
@@ -1472,6 +1621,99 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
                 grouped.append(copy_e)
         return grouped
 
+    def _update_hourly_plan(self, snapshot: EnergySnapshot) -> None:
+        """Learn base load, score the shadow plan, and replan (read-only, every 5 min)."""
+        now = snapshot.now
+        tz = dt_util.get_default_time_zone()
+        local_now = now.astimezone(tz)
+        if snapshot.load_power_w is not None and not snapshot.critical_sensor_invalid:
+            flex_w = max(0.0, snapshot.ev_power_w or 0.0)
+            if snapshot.heater_on and snapshot.heater_power_w is not None:
+                flex_w += max(0.0, snapshot.heater_power_w)
+            if snapshot.pool_on and snapshot.pool_power_w is not None:
+                flex_w += max(0.0, snapshot.pool_power_w)
+            self._base_load.observe(local_now.hour, max(0.0, snapshot.load_power_w - flex_w))
+
+        stale = timedelta(seconds=self.config.stale_timeout_seconds)
+
+        def _fresh(value: float | None, ts: datetime | None) -> float | None:
+            if value is None or ts is None or now - ts > stale:
+                return None
+            return value
+
+        closed = self._shadow.observe(
+            local_now,
+            _fresh(snapshot.ev_power_w, snapshot.ev_sample_time),
+            _fresh(
+                snapshot.solar_power_w, snapshot.solar_sample_time or snapshot.local_sample_time
+            ),
+            self.hourly_plan,
+        )
+        if closed is not None:
+            self._checkpoint_pending = True
+
+        if (
+            self._hourly_plan_at is not None
+            and now - self._hourly_plan_at < timedelta(minutes=5)
+            and self._hourly_plan_at.astimezone(tz).hour == local_now.hour
+        ):
+            return
+        # Mark the attempt first: a persistent planner error retries every 5 min, not per tick.
+        self._hourly_plan_at = now
+        opts = self.entry.options
+        data = {**self.entry.data, **opts}
+        pv_series: dict[datetime, float] = {}
+        forecast_ids = data.get(CONF_SOLAR_HOURLY_FORECAST_ENTITIES) or []
+        if isinstance(forecast_ids, str):
+            forecast_ids = [forecast_ids]
+        for entity_id in forecast_ids:
+            st = self.hass.states.get(entity_id)
+            if st is not None:
+                for hour, kwh in parse_pv_forecast(st.attributes, tz).items():
+                    pv_series.setdefault(hour, kwh)
+        price_series: dict[datetime, float] = {}
+        tariff_id = data.get(CONF_TARIFF_PRICE_ENTITY)
+        price_unit_ok = True
+        if tariff_id and (t_st := self.hass.states.get(tariff_id)) is not None:
+            price_series = parse_price_series(t_st.attributes, local_now, tz)
+            price_unit_ok = (
+                price_unit_factor(
+                    t_st.attributes.get("unit_of_measurement") or t_st.attributes.get("unit")
+                )
+                is not None
+            )
+        if not price_series and price_unit_ok and snapshot.tariff_price_eur is not None:
+            price_series = {
+                local_now.replace(minute=0, second=0, microsecond=0): snapshot.tariff_price_eur
+            }
+        cfg = self.config
+        volts = cfg.nominal_voltage_v
+        self.hourly_plan = build_ev_hourly_plan(
+            local_now,
+            ev_connected=snapshot.ev_connected,
+            ev_soc=snapshot.ev_soc,
+            target_soc=cfg.ev_target_soc,
+            battery_kwh=float(opts.get(CONF_EV_BATTERY_KWH, DEFAULT_EV_BATTERY_KWH)),
+            deadline=resolve_deadline(local_now, cfg.ev_target_time_hhmm, tz),
+            charger_min_w=cfg.ev_min_amps * volts,
+            charger_max_w=cfg.ev_max_amps * volts,
+            pv_kwh_by_hour=pv_series,
+            price_by_hour=price_series,
+            base_load_w_by_hour=self._base_load.by_hour,
+            allow_grid=cfg.ev_allow_grid_topup,
+            import_limit_w=max(0.0, cfg.contracted_power_w - cfg.icp_margin_w),
+        )
+
+    def get_hourly_plan_payload(self) -> dict[str, Any]:
+        """JSON payload: current read-only plan plus shadow accuracy."""
+        return {
+            "mode": "shadow",
+            "plan": self.hourly_plan.as_dict() if self.hourly_plan else None,
+            "accuracy": self._shadow.accuracy(),
+            "recent_hours": [o.as_dict() for o in self._shadow.history[-24:]],
+            "base_load_w_by_hour": self._base_load.as_dict(),
+        }
+
     def get_panel_snapshot(self) -> dict[str, Any]:
         """Build JSON-serializable payload for the custom sidebar Web Component."""
         plan = getattr(self, "data", None)
@@ -1590,8 +1832,17 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
                 "savings_formula": plan.savings_formula if plan else "",
                 "freshness_by_source": plan.freshness_by_source if plan else {},
                 "simulated_actions": [asdict(a) for a in plan.simulated_actions] if plan else [],
+                "ev_grid_assist_w": plan.ev_grid_assist_w if plan else 0.0,
+                "ev_surplus_ewma_w": plan.ev_surplus_ewma_w if plan else None,
+                "ev_surplus_trend_w_per_min": plan.ev_surplus_trend_w_per_min if plan else 0.0,
+                "ev_grid_assist_session_wh": plan.ev_grid_assist_session_wh if plan else 0.0,
+                "ev_grid_assist_today_wh": plan.ev_grid_assist_today_wh if plan else 0.0,
+                "ev_solar_fraction_today_pct": (plan.ev_solar_fraction_today_pct if plan else None),
+                "ev_extra_start_margin_amps": plan.ev_extra_start_margin_amps if plan else 0,
+                "ev_grid_assist_status": plan.ev_grid_assist_status if plan else "disabled",
             },
             "config": {
+                "ev_grid_assist_enabled": self.config.ev_grid_assist_enabled,
                 "contracted_power_w": self.config.contracted_power_w,
                 "icp_margin_w": self.config.icp_margin_w,
                 "house_soc_floor": self.config.house_soc_floor,
@@ -1618,6 +1869,7 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
                 "entities": dict(self.entry.data),
             },
             "blackbox": self.get_filtered_blackbox()[:50],
+            "hourly_plan": self.get_hourly_plan_payload(),
         }
 
     async def async_shutdown(self) -> None:

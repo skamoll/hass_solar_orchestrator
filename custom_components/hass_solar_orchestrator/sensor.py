@@ -13,7 +13,14 @@ from homeassistant.components.sensor import (
     SensorStateClass,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import EntityCategory, UnitOfElectricCurrent, UnitOfPower, UnitOfTime
+from homeassistant.const import (
+    PERCENTAGE,
+    EntityCategory,
+    UnitOfElectricCurrent,
+    UnitOfEnergy,
+    UnitOfPower,
+    UnitOfTime,
+)
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
@@ -21,6 +28,26 @@ from .const import DOMAIN
 from .coordinator import SolarOrchestratorCoordinator
 from .entity import OrchestratorEntity
 from .models import DispatchPlan
+
+
+def _hourly_plan_attrs(c: SolarOrchestratorCoordinator) -> dict[str, Any]:
+    payload = c.get_hourly_plan_payload()
+    plan = payload["plan"] or {}
+    return {
+        "mode": "shadow",
+        "summary": plan.get("summary"),
+        "deadline": plan.get("deadline"),
+        "energy_needed_kwh": plan.get("energy_needed_kwh"),
+        "solar_kwh": plan.get("solar_kwh"),
+        "grid_kwh": plan.get("grid_kwh"),
+        "shortfall_kwh": plan.get("shortfall_kwh"),
+        "est_grid_cost_eur": plan.get("est_grid_cost_eur"),
+        "pv_coverage": plan.get("pv_coverage"),
+        "price_coverage": plan.get("price_coverage"),
+        "warnings": plan.get("warnings", []),
+        "slots": plan.get("slots", []),
+        "accuracy": payload["accuracy"],
+    }
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -56,6 +83,8 @@ SENSORS: tuple[OrchestratorSensorDescription, ...] = (
                 else None
             ),
             "handoff_waiting_for_off": c.runtime_state.handoff_waiting_for_off,
+            "ev_grid_assist_status": p.ev_grid_assist_status,
+            "ev_extra_start_margin_amps": p.ev_extra_start_margin_amps,
         },
     ),
     OrchestratorSensorDescription(
@@ -94,6 +123,51 @@ SENSORS: tuple[OrchestratorSensorDescription, ...] = (
         state_class=SensorStateClass.MEASUREMENT,
         native_unit_of_measurement=UnitOfElectricCurrent.AMPERE,
         value_fn=lambda _c, p: p.recommended_ev_amps,
+    ),
+    OrchestratorSensorDescription(
+        key="ev_grid_assist_power",
+        translation_key="ev_grid_assist_power",
+        device_class=SensorDeviceClass.POWER,
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=UnitOfPower.WATT,
+        value_fn=lambda _c, p: p.ev_grid_assist_w,
+        attrs_fn=lambda _c, p: {
+            "status": p.ev_grid_assist_status,
+            "ev_surplus_ewma_w": p.ev_surplus_ewma_w,
+            "ev_surplus_trend_w_per_min": p.ev_surplus_trend_w_per_min,
+            "ev_grid_assist_session_wh": p.ev_grid_assist_session_wh,
+            "ev_extra_start_margin_amps": p.ev_extra_start_margin_amps,
+        },
+    ),
+    OrchestratorSensorDescription(
+        key="ev_grid_assist_energy_today",
+        translation_key="ev_grid_assist_energy_today",
+        device_class=SensorDeviceClass.ENERGY,
+        state_class=SensorStateClass.TOTAL_INCREASING,
+        native_unit_of_measurement=UnitOfEnergy.WATT_HOUR,
+        value_fn=lambda _c, p: p.ev_grid_assist_today_wh,
+    ),
+    OrchestratorSensorDescription(
+        key="ev_hourly_plan",
+        translation_key="ev_hourly_plan",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=lambda c, _p: c.hourly_plan.status if c.hourly_plan else None,
+        attrs_fn=lambda c, _p: _hourly_plan_attrs(c),
+    ),
+    OrchestratorSensorDescription(
+        key="ev_plan_grid_energy",
+        translation_key="ev_plan_grid_energy",
+        device_class=SensorDeviceClass.ENERGY,
+        native_unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+        suggested_display_precision=1,
+        value_fn=lambda c, _p: round(c.hourly_plan.grid_kwh, 2) if c.hourly_plan else None,
+    ),
+    OrchestratorSensorDescription(
+        key="ev_solar_fraction_today",
+        translation_key="ev_solar_fraction_today",
+        state_class=SensorStateClass.MEASUREMENT,
+        native_unit_of_measurement=PERCENTAGE,
+        value_fn=lambda _c, p: p.ev_solar_fraction_today_pct,
     ),
     OrchestratorSensorDescription(
         key="pool_minutes_today",
@@ -157,6 +231,8 @@ class OrchestratorSensor(OrchestratorEntity, SensorEntity):
     """Sensor entity exposing orchestrator telemetry and explanations."""
 
     entity_description: OrchestratorSensorDescription
+    # The hourly plan's slot list changes every replan; keep it out of the recorder.
+    _unrecorded_attributes = frozenset({"slots", "accuracy", "warnings"})
 
     def __init__(
         self,
