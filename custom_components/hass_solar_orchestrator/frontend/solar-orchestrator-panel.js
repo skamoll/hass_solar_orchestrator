@@ -223,14 +223,14 @@ class SolarOrchestratorPanel extends HTMLElement {
       <style>
         :host {
           display: block; min-height: 100vh;
-          background: var(--primary-background-color, #111);
-          color: var(--primary-text-color, #eee);
-          font-family: var(--paper-font-body1_-_font-family, Roboto, sans-serif);
+          background: #0b1120;
+          color: #f8fafc;
+          font-family: Inter, Roboto, sans-serif;
         }
         * { box-sizing: border-box; }
         .header {
           position: sticky; top: 0; z-index: 20;
-          background: var(--app-header-background-color, var(--card-background-color, #1c1c1c));
+          background: #0b1120;
           border-bottom: 1px solid var(--divider-color, #333);
           padding: 10px 16px; display: flex; flex-wrap: wrap; align-items: center;
           gap: 10px; justify-content: space-between;
@@ -260,9 +260,9 @@ class SolarOrchestratorPanel extends HTMLElement {
         .wrap { max-width: 1360px; margin: 0 auto; padding: 14px; }
         .grid { display: grid; grid-template-columns: repeat(12, 1fr); gap: 14px; }
         .card {
-          background: linear-gradient(180deg, rgba(19,30,54,0.95) 0%, rgba(14,22,40,0.95) 100%);
-          border: 1px solid rgba(56,189,248,0.16); border-radius: 14px; padding: 16px;
-          box-shadow: 0 8px 24px rgba(0,0,0,0.28);
+          background: #111827;
+          border: 1px solid #334155; border-radius: 14px; padding: 20px;
+          box-shadow: none;
         }
         .c12 { grid-column: span 12; }
         .c8 { grid-column: span 8; }
@@ -272,7 +272,7 @@ class SolarOrchestratorPanel extends HTMLElement {
         .c4 { grid-column: span 4; }
         @media (max-width: 960px) { .c8, .c7, .c6, .c5, .c4 { grid-column: span 12; } }
         h3 { margin: 0 0 10px 0; font-size: 15px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
-        .muted { color: var(--secondary-text-color, #94a3b8); font-size: 12px; }
+        .muted { color: #94a3b8; font-size: 12px; }
         .big { font-size: 19px; font-weight: 700; }
         .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
         .btn {
@@ -282,7 +282,7 @@ class SolarOrchestratorPanel extends HTMLElement {
         }
         .btn:hover:not(:disabled) { background: rgba(51,65,85,0.9); }
         .btn.primary { background: var(--primary-color, #03a9f4); color: #fff; border-color: transparent; }
-        .btn.amber { background: linear-gradient(180deg, #fbbf24 0%, #f59e0b 100%); color: #0f172a; border-color: transparent; font-weight: 700; }
+        .btn.amber { background: #f59e0b; color: #0f172a; border-color: transparent; font-weight: 700; }
         .btn.danger { background: rgba(244,67,54,0.2); color: #ef5350; border-color: rgba(244,67,54,0.4); }
         .btn:disabled { opacity: 0.45; cursor: not-allowed; }
         .cfg-hero { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
@@ -304,35 +304,6 @@ class SolarOrchestratorPanel extends HTMLElement {
           border: 1px solid rgba(56,189,248,0.25); display: flex; align-items: center; justify-content: center; font-size: 17px; flex-shrink: 0;
         }
         .load-sub { font-family: monospace; font-size: 11px; color: #94a3b8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 240px; }
-        .badge-mode {
-          padding: 3px 10px; border-radius: 999px; font-size: 11px; font-weight: 700;
-          background: rgba(245,158,11,0.2); color: #fbbf24; border: 1px solid rgba(245,158,11,0.45);
-        }
-        .badge-mode.active { background: rgba(34,197,94,0.2); color: #4ade80; border-color: rgba(34,197,94,0.45); }
-        .sw-toggle {
-          position: relative; width: 40px; height: 22px; border-radius: 999px;
-          background: rgba(100,116,139,0.45); border: 1px solid rgba(148,163,184,0.3);
-          cursor: pointer; padding: 0; transition: background 0.2s; flex-shrink: 0;
-        }
-        .sw-toggle.on { background: #22c55e; border-color: #16a34a; }
-        .sw-toggle::after {
-          content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px;
-          border-radius: 50%; background: #fff; transition: transform 0.2s;
-        }
-        .sw-toggle.on::after { transform: translateX(18px); }
-        .sw-toggle:disabled { opacity: 0.4; cursor: not-allowed; }
-        .mode-cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-top: 8px; }
-        .mode-card {
-          padding: 12px; border-radius: 11px; background: rgba(15,23,42,0.65);
-          border: 1px solid rgba(148,163,184,0.18); cursor: pointer; text-align: left; color: inherit;
-          display: flex; flex-direction: column; gap: 6px; transition: border-color 0.2s, box-shadow 0.2s;
-        }
-        .mode-card.active {
-          border-color: #22c55e; background: rgba(34,197,94,0.1);
-          box-shadow: 0 0 0 1px rgba(34,197,94,0.35), 0 0 16px rgba(34,197,94,0.12);
-        }
-        .mode-card-hdr { display: flex; align-items: center; justify-content: space-between; font-weight: 700; font-size: 13.5px; }
-        .mode-card.active .mode-card-hdr { color: #4ade80; }
         .ha-table { width: 100%; border-collapse: collapse; font-size: 12.5px; margin-top: 6px; }
         .ha-table th { text-align: left; color: #94a3b8; font-weight: 600; padding: 7px 8px; border-bottom: 1px solid rgba(148,163,184,0.18); font-size: 11.5px; }
         .ha-table td { padding: 7px 8px; border-bottom: 1px solid rgba(148,163,184,0.09); vertical-align: middle; }
@@ -342,7 +313,7 @@ class SolarOrchestratorPanel extends HTMLElement {
         .st-pill.warn { background: rgba(245,158,11,0.18); color: #fbbf24; border: 1px solid rgba(245,158,11,0.4); }
         .st-pill.off { background: rgba(148,163,184,0.16); color: #cbd5e1; border: 1px solid rgba(148,163,184,0.3); }
         .tariff-split { display: grid; grid-template-columns: 1.15fr 1fr; gap: 12px; margin-top: 8px; }
-        @media (max-width: 700px) { .tariff-split, .mode-cards { grid-template-columns: 1fr; } }
+        @media (max-width: 700px) { .tariff-split { grid-template-columns: 1fr; } }
         .sub-box { padding: 12px; border-radius: 11px; background: rgba(15,23,42,0.55); border: 1px solid rgba(148,163,184,0.13); }
         .sub-box-title { font-size: 12.5px; font-weight: 700; color: #38bdf8; margin-bottom: 10px; display: flex; align-items: center; gap: 6px; }
         .field-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; font-size: 12.5px; }
@@ -377,34 +348,38 @@ class SolarOrchestratorPanel extends HTMLElement {
         .icp-fill.crit { background: #ef5350; }
         .hero-status {
           position: relative; overflow: hidden;
-          background:
-            linear-gradient(90deg, rgba(11,18,35,0.92) 0%, rgba(16,25,48,0.72) 52%, rgba(16,25,48,0.25) 100%),
-            url("/hass_solar_orchestrator_static/assets/hero-mountains.jpg") center 62% / cover no-repeat;
-          border: 1px solid rgba(245,158,11,0.32);
+          background: #111827;
+          border: 1px solid #334155;
         }
+        [hidden] { display: none !important; }
+        .hero-metrics { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 12px; margin-block: 16px; }
+        .hero-metrics strong, .equip-value { display: block; font-size: clamp(20px, 3vw, 32px); font-variant-numeric: tabular-nums; }
+        .decision { border-top: 1px solid #334155; padding-top: 16px; }
+        .decision p { margin: 6px 0; }
+        .phase { margin: 12px 0 0; font-size: 16px; color: #94a3b8; }
+        .thermal-curve { width: 100%; height: 160px; display: block; }
+        .thermal-scroll { overflow-x: auto; }
+        .thermal-tracks { min-width: 420px; }
+        .thermal-label { margin-top: 10px; }
+        .thermal-tracks :is(.hp-chart, .hp-price, .hp-lbls) { gap: 0; padding-inline: 0; }
+        .thermal-tracks :is(.hp-col, .hp-price > div, .hp-lbls > div) { min-width: 0; }
+        .thermal-tracks .hp-price > div { height: 10px; }
+        .scan-table { overflow-x: auto; }
+        .scan-table summary { cursor: pointer; }
+        .load-card-row { flex-wrap: wrap; }
+        .wk-blk { min-height: 22px; }
         .hero-sun-badge {
           width: 54px; height: 54px; border-radius: 50%; flex-shrink: 0;
-          background: radial-gradient(circle, rgba(251,191,36,0.28) 0%, rgba(245,158,11,0.08) 70%);
-          border: 2px solid #f59e0b; box-shadow: 0 0 18px rgba(245,158,11,0.35);
+          background: #1e293b;
+          border: 2px solid #f59e0b;
           display: flex; align-items: center; justify-content: center; font-size: 26px; color: #fbbf24;
         }
-        .flow-card {
-          display: flex; flex-direction: column; justify-content: space-between;
-          background:
-            radial-gradient(circle at 50% 44%, rgba(14,165,233,0.12) 0%, transparent 58%),
-            linear-gradient(180deg, rgba(15,24,46,0.98) 0%, rgba(10,16,32,0.98) 100%);
-        }
-        .flow-pills {
-          display: inline-flex; background: rgba(15,23,42,0.8); border: 1px solid rgba(148,163,184,0.2);
-          border-radius: 999px; padding: 2px; font-size: 11.5px;
-        }
-        .flow-pill { padding: 3px 10px; border-radius: 999px; color: #94a3b8; }
-        .flow-pill.active { background: rgba(99,102,241,0.35); color: #e0e7ff; font-weight: 700; border: 1px solid rgba(129,140,248,0.5); }
+        .flow-card { display: flex; flex-direction: column; justify-content: space-between; }
         .flow-svg { width: 100%; max-height: 270px; display: block; margin: 4px 0 10px 0; }
-        .flow-line { stroke: rgba(56,189,248,0.38); stroke-width: 2.2; fill: none; }
-        .flow-line.idle { stroke: rgba(148,163,184,0.22); }
+        .flow-line { stroke: rgba(148,163,184,0.72); stroke-width: 2; fill: none; }
+        .flow-line.idle { stroke: rgba(148,163,184,0.10); }
         .flow-chevs.idle { display: none; }
-        .flow-chev { fill: none; stroke: #fbbf24; stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; offset-rotate: auto; animation: flowchev var(--dur, 1.4s) linear infinite; }
+        .flow-chev { fill: none; stroke: #f59e0b; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; offset-rotate: auto; animation: flowchev var(--dur, 1.4s) linear infinite; }
         .flow-chev.c2 { animation-delay: calc(var(--dur, 1.4s) * -0.333); }
         .flow-chev.c3 { animation-delay: calc(var(--dur, 1.4s) * -0.666); }
         .flow-chevs.rev .flow-chev { offset-rotate: auto 180deg; animation-direction: reverse; }
@@ -454,7 +429,7 @@ class SolarOrchestratorPanel extends HTMLElement {
         .sem-col { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 5px; height: 100%; justify-content: flex-end; }
         .sem-bar {
           width: 100%; max-width: 38px; border-radius: 6px 6px 0 0;
-          background: linear-gradient(180deg, #4ade80 0%, #16a34a 100%);
+          background: #22c55e;
           box-shadow: 0 0 12px rgba(34,197,94,0.28); transition: height 0.3s;
         }
         .hp-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
@@ -479,10 +454,10 @@ class SolarOrchestratorPanel extends HTMLElement {
         .hp-warn { margin-top: 8px; font-size: 12px; color: #fbbf24; }
         .wk { margin-top: 10px; cursor: pointer; border-radius: 10px; padding: 8px 10px; background: rgba(128,128,128,0.06); }
         .wk:hover { background: rgba(128,128,128,0.12); }
-        .wk-row { display: grid; grid-template-columns: 34px 1fr; align-items: center; gap: 6px; height: 22px; }
+        .wk-row { display: grid; grid-template-columns: 34px 1fr; align-items: center; gap: 6px; height: 30px; }
         .wk-day { font-size: 11px; color: #94a3b8; font-weight: 600; }
         .wk-day.today { color: #f59e0b; }
-        .wk-track { position: relative; height: 16px; border-radius: 4px; background: rgba(148,163,184,0.10); }
+        .wk-track { position: relative; height: 22px; border-radius: 4px; background: rgba(148,163,184,0.10); }
         .wk-hours { display: grid; grid-template-columns: 34px 1fr; gap: 6px; }
         .wk-hours > div:last-child { position: relative; height: 14px; font-size: 10px; color: #64748b; }
         .wk-blk { position: absolute; top: 0; bottom: 0; border-radius: 4px; background: rgba(249,115,22,0.75); font-size: 10px; color: #fff; overflow: hidden; white-space: nowrap; padding-left: 3px; line-height: 16px; }
@@ -491,7 +466,7 @@ class SolarOrchestratorPanel extends HTMLElement {
         .sem-lbls { display: flex; gap: 12px; padding: 5px 8px 0 8px; font-size: 11px; color: #94a3b8; }
         .sem-lbls > div { flex: 1; text-align: center; }
         input, select {
-          background: var(--primary-background-color, #111); color: var(--primary-text-color, #eee);
+          background: #1e293b; color: #f8fafc;
           border: 1px solid var(--divider-color, #555); border-radius: 6px; padding: 6px 8px; font-size: 13px;
         }
         .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; }
@@ -539,6 +514,7 @@ class SolarOrchestratorPanel extends HTMLElement {
 
       <div class="wrap" id="view-status">
         <div class="grid">
+          <h2 class="phase c12">Estado</h2>
           <div class="card c12 hero-status">
             <div class="row">
               <div class="row" style="gap:14px">
@@ -558,6 +534,17 @@ class SolarOrchestratorPanel extends HTMLElement {
                 <span class="pill warning" id="st-telemetry-status" hidden></span>
               </div>
             </div>
+            <div class="hero-metrics">
+              <div class="muted">Intercambio con red<strong id="st-grid">—</strong></div>
+              <div class="muted">Batería<strong id="st-battery">—</strong></div>
+              <div class="muted">Reserva configurada<strong id="st-reserve">—</strong></div>
+            </div>
+          </div>
+
+          <div class="card c12 decision">
+            <h3><ha-icon icon="mdi:brain"></ha-icon> Decisión del orquestador</h3>
+            <p id="st-decision">—</p>
+            <p class="muted" id="st-goal" hidden></p>
           </div>
 
           <div class="card c12" id="byd-nag-banner" style="border-color:#ffa726;background:rgba(255,152,0,0.1)" hidden>
@@ -569,17 +556,19 @@ class SolarOrchestratorPanel extends HTMLElement {
 
           <div class="card c7 flow-card">
             <div class="row">
-              <h3 style="margin:0">⚡ Flujo energético en vivo (V3-M11)</h3>
-              <div class="flow-pills">
-                <span class="flow-pill active">En tiempo real</span>
-                <span class="flow-pill">24 h</span>
-                <span class="flow-pill">7 días</span>
-              </div>
+              <h3 style="margin:0">⚡ Flujo energético en vivo</h3>
             </div>
-            <svg class="flow-svg" viewBox="0 0 520 236" aria-label="Flujo energético solar">
+            <svg class="flow-svg" viewBox="0 0 520 282" aria-label="Flujo energético solar">
+              <path id="svg-l-pool" class="flow-line idle" d="M260,173 L260,211"/>
+              <g id="svg-c-pool" class="flow-chevs idle">
+                <path class="flow-chev" style="offset-path:path('M260,173 L260,211')" d="M-3,-3.5 L2,0 L-3,3.5"/>
+              </g>
+              <circle cx="260" cy="244" r="33" fill="#111827" stroke="#38bdf8" stroke-width="2"/>
+              <text x="260" y="239" text-anchor="middle" class="node-title">Depuradora</text>
+              <text id="svg-t-pool" x="260" y="255" text-anchor="middle" class="node-val">—</text>
               <defs>
                 <filter id="so-glow" x="-30%" y="-30%" width="160%" height="160%">
-                  <feGaussianBlur stdDeviation="3.5" result="blur"/>
+                  <feGaussianBlur stdDeviation="1.2" result="blur"/>
                   <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
                 </filter>
               </defs>
@@ -651,16 +640,16 @@ class SolarOrchestratorPanel extends HTMLElement {
             </svg>
             <div class="flow-grid">
               <div class="node"><div class="muted">☀️ Solar</div><div class="val" id="val-solar">—</div><div class="muted" id="fr-solar">—</div></div>
-              <div class="node"><div class="muted">🏠 Casa (#1 fija)</div><div class="val" id="val-house">—</div><div class="muted">Inamovible</div></div>
+              <div class="node"><div class="muted">🏠 Casa</div><div class="val" id="val-house">—</div><div class="muted">Inamovible</div></div>
               <div class="node"><div class="muted">🗼 Red</div><div class="val" id="val-grid">—</div><div class="muted" id="fr-grid">—</div></div>
-              <div class="node"><div class="muted">🔋 Batería (<span id="val-batsoc">—</span>%)</div><div class="val" id="val-bat">—</div><div class="muted">Solo lectura (D2)</div></div>
+              <div class="node"><div class="muted">🔋 Batería (<span id="val-batsoc">—</span>%)</div><div class="val" id="val-bat">—</div><div class="muted">Solo lectura</div></div>
             </div>
           </div>
 
           <div class="c5 cfg-stack">
             <div class="card">
               <div class="row">
-                <h3 style="margin:0"><ha-icon icon="mdi:water-boiler" style="color:#38bdf8"></ha-icon> Termo eléctrico (1,05 kW · V3-M01..M03)</h3>
+                <h3 style="margin:0"><ha-icon icon="mdi:water-boiler" style="color:#38bdf8"></ha-icon> Termo eléctrico</h3>
                 <span class="pill" id="badge-termo-state">—</span>
               </div>
               <div class="equip-body" style="margin-top:10px">
@@ -668,7 +657,7 @@ class SolarOrchestratorPanel extends HTMLElement {
                   <img class="equip-img" src="/hass_solar_orchestrator_static/assets/termo-elacell.jpg" alt="Termo eléctrico">
                 </div>
                 <div class="equip-info">
-                  <div><ha-icon icon="mdi:water-thermometer" style="color:#38bdf8"></ha-icon> Agua: <strong id="val-termo-temp">—</strong> °C &nbsp; <ha-icon icon="mdi:flash" style="color:#fbbf24"></ha-icon> Potencia: <strong id="val-termo-pwr">—</strong></div>
+                  <div><ha-icon icon="mdi:water-thermometer" style="color:#38bdf8"></ha-icon> <span class="equip-value" style="color:#fb923c"><strong id="val-termo-temp">—</strong> °C</span> <ha-icon icon="mdi:flash" style="color:#fbbf24"></ha-icon> Potencia: <strong id="val-termo-pwr">—</strong></div>
                   <div class="muted" id="val-termo-reason" style="margin:6px 0">—</div>
                   <div class="row" style="margin-top:8px">
                     <button class="btn amber" id="btn-extra-shower">+ Ducha extra hoy</button>
@@ -680,7 +669,7 @@ class SolarOrchestratorPanel extends HTMLElement {
 
             <div class="card">
               <div class="row">
-                <h3 style="margin:0"><ha-icon icon="mdi:car-electric" style="color:#38bdf8"></ha-icon> BYD Atto 3 & Trydan (M04 / M05)</h3>
+                <h3 style="margin:0"><ha-icon icon="mdi:car-electric" style="color:#38bdf8"></ha-icon> BYD Atto 3 y Trydan</h3>
                 <span class="pill" id="badge-ev-mode">observing</span>
               </div>
               <div class="equip-body" style="margin-top:10px">
@@ -688,7 +677,7 @@ class SolarOrchestratorPanel extends HTMLElement {
                   <img class="equip-img" src="/hass_solar_orchestrator_static/assets/byd-atto3.jpg" alt="BYD Atto 3">
                 </div>
                 <div class="equip-info">
-                  <div>SoC: <strong id="val-ev-soc">—</strong>%</div>
+                  <div class="equip-value" style="color:#38bdf8"><strong id="val-ev-soc">—</strong> %</div>
                   <div class="icp-bar" style="width:100%;margin:5px 0"><div class="icp-fill" id="ev-soc-bar" style="width:0%"></div></div>
                   <div style="font-size:12.5px">Carga: <strong id="val-ev-pwr">—</strong> (<span id="val-ev-amps">—</span> A)</div>
                   <div class="muted" id="val-ev-reason" style="margin:3px 0">—</div>
@@ -703,25 +692,16 @@ class SolarOrchestratorPanel extends HTMLElement {
 
             <div class="card">
               <div class="row">
-                <h3 style="margin:0"><ha-icon icon="mdi:pool" style="color:#38bdf8"></ha-icon> Depuradora & Ahorro (V3-M07 / M08)</h3>
+                <h3 style="margin:0"><ha-icon icon="mdi:pool" style="color:#38bdf8"></ha-icon> Depuradora</h3>
                 <span class="pill" id="badge-pool-mode">observing</span>
               </div>
               <div style="margin-top:6px;font-size:13px">Depuradora hoy: <strong id="val-pool-min">0</strong> / <span id="val-pool-max">360</span> min</div>
               <div class="icp-bar" style="width:100%;margin:7px 0"><div class="icp-fill" id="pool-bar" style="width:0%"></div></div>
               <div class="muted" id="val-pool-season" style="margin-bottom:6px" hidden></div>
-              <div class="pool-kpis">
-                <div><div class="muted">🍃 Ahorro hoy</div><strong id="val-savings">—</strong></div>
-                <div><div class="muted">🛒 Compra red</div><strong id="val-import-cost">—</strong></div>
-                <div><div class="muted">☁️ Nubes hoy</div><strong><span id="val-cloud-pocket">0.00</span> / 0.50 kWh</strong></div>
-                <div><div class="muted">🪙 Vertido hoy</div><strong id="val-export-rev">—</strong></div>
-              </div>
-              <div class="net-cost-pill">
-                <span>♻️ Coste neto hoy / mes:</span>
-                <strong id="val-net-cost" style="color:#4ade80">—</strong>
-              </div>
             </div>
           </div>
 
+          <h2 class="phase c12">Predicción</h2>
           <div class="card c12" id="hp-card">
             <div class="hp-head">
               <h3 style="margin:0">🗓️ Plan del VE · próximas horas</h3>
@@ -744,13 +724,12 @@ class SolarOrchestratorPanel extends HTMLElement {
               </div>
               <div class="hp-kpis" id="hp-kpis"></div>
             </div>
-            <div class="muted" id="hp-accuracy" style="margin-top:8px;font-size:12px"></div>
             <div class="hp-warn" id="hp-warn"></div>
           </div>
 
           <div class="card c12" id="hw-card">
             <div class="hp-head">
-              <h3 style="margin:0">🚿 Plan del termo · agua caliente garantizada</h3>
+              <h3 style="margin:0">Plan térmico · próximas 24 h</h3>
               <div class="row">
                 <span class="pill" id="hw-mode">—</span>
                 <span class="pill" id="hw-status">—</span>
@@ -758,17 +737,22 @@ class SolarOrchestratorPanel extends HTMLElement {
             </div>
             <div class="hp-summary" id="hw-summary">—</div>
             <div id="hw-body">
-              <div class="hp-lbls" id="hw-temps" title="Temperatura prevista del agua al final de cada hora (°C)"></div>
+              <div class="hp-kpis" id="hw-kpis"></div>
+              <div class="thermal-scroll"><div class="thermal-tracks">
+              <div class="muted thermal-label" id="hw-scale"></div>
+              <svg id="hw-temps" class="thermal-curve" viewBox="0 0 1000 140" preserveAspectRatio="none" role="img" aria-label="Curva de temperatura prevista"></svg>
+              <div class="muted thermal-label">Calentamiento programado y consumo previsto</div>
               <div class="hp-chart" id="hw-chart" role="img" aria-label="Plan horario del termo" style="height:90px"></div>
+              <div class="muted thermal-label">Precio de la red por hora</div>
               <div class="hp-price" id="hw-price" title="Precio de la red por hora (verde = barato, rojo = caro)"></div>
               <div class="hp-lbls" id="hw-lbls"></div>
+              </div></div>
               <div class="hp-legend">
                 <span><i style="background:#22c55e"></i>Termo con sol</span>
                 <span><i style="background:#3b82f6"></i>Termo con red</span>
                 <span><i style="background:rgba(34,211,238,0.12);border-top:2px solid rgba(34,211,238,0.85)"></i>Agua consumida prevista</span>
                 <span>🚿 Hora de ducha</span>
               </div>
-              <div class="hp-kpis" id="hw-kpis"></div>
             </div>
             <div class="wk" id="hw-week" title="Pulsa para editar la semana en Home Assistant" hidden></div>
             <div class="muted" id="hw-times" style="margin-top:8px;font-size:12px"></div>
@@ -790,6 +774,7 @@ class SolarOrchestratorPanel extends HTMLElement {
             <div class="sem-lbls" id="sem-bars-lbls"></div>
           </div>
 
+          <h2 class="phase c12">Evaluación</h2>
           <div class="card c12">
             <div class="row">
               <h3 style="margin:0">📚 Caja Negra local (<span id="bb-count">0</span>)</h3>
@@ -818,6 +803,20 @@ class SolarOrchestratorPanel extends HTMLElement {
               </div>
               <div class="bb-list" id="bb-list"></div>
             </div>
+          </div>
+          <div class="card c12">
+            <h3>Balance económico</h3>
+              <div class="pool-kpis">
+                <div><div class="muted">🍃 Ahorro hoy</div><strong id="val-savings">—</strong></div>
+                <div><div class="muted">🛒 Compra red</div><strong id="val-import-cost">—</strong></div>
+                <div><div class="muted">☁️ Nubes hoy</div><strong><span id="val-cloud-pocket">0.00</span> / 0.50 kWh</strong></div>
+                <div><div class="muted">🪙 Vertido hoy</div><strong id="val-export-rev">—</strong></div>
+              </div>
+              <div class="net-cost-pill">
+                <span>♻️ Coste neto hoy / mes:</span>
+                <strong id="val-net-cost" style="color:#4ade80">—</strong>
+              </div>
+            <p class="muted" id="hp-accuracy"></p>
           </div>
         </div>
       </div>
@@ -849,28 +848,14 @@ class SolarOrchestratorPanel extends HTMLElement {
 
           <div class="c5 cfg-stack">
             <div class="card">
-              <h3>🔌 Activación granular por carga (V3-M10) <span class="help-tip" title="Cada carga arranca en Observación (0 escrituras). Si hay automatizaciones antiguas activas en HA, el paso a Activo queda bloqueado.">?</span></h3>
+              <h3>🔌 Modo por dispositivo <span class="help-tip" title="Cada carga arranca en Observación (0 escrituras). Si hay automatizaciones antiguas activas en HA, el paso a Activo queda bloqueado.">?</span></h3>
               <div id="granular-loads-list"></div>
             </div>
 
             <div class="card">
               <h3>🔀 Modo global del árbitro <span class="help-tip" title="Define la estrategia principal del orquestador.">?</span></h3>
-              <div class="mode-cards" id="global-mode-cards">
-                <button type="button" class="mode-card" data-gmode="auto_solar">
-                  <div class="mode-card-hdr"><span>☀️ Auto Solar</span><span class="mc-chk"></span></div>
-                  <div class="muted">Prioriza el excedente y optimiza el consumo.</div>
-                </button>
-                <button type="button" class="mode-card" data-gmode="manual_total">
-                  <div class="mode-card-hdr"><span>✋ Manual</span><span class="mc-chk"></span></div>
-                  <div class="muted">Respeta forzados manuales.</div>
-                </button>
-                <button type="button" class="mode-card" data-gmode="observing">
-                  <div class="mode-card-hdr"><span>🔭 Observación</span><span class="mc-chk"></span></div>
-                  <div class="muted">Monitoriza sin actuar.</div>
-                </button>
-              </div>
               <div class="field-row" style="margin-top:10px">
-                <label for="sel-global-mode" class="muted">Selector completo de modo</label>
+                <label for="sel-global-mode" class="muted">Estrategia</label>
                 <select id="sel-global-mode">
                   <option value="observing">🛡️ Modo Sombra (observing)</option>
                   <option value="auto_solar">☀️ Auto Solar</option>
@@ -885,7 +870,7 @@ class SolarOrchestratorPanel extends HTMLElement {
 
           <div class="card c7">
             <div class="row" style="margin-bottom:6px">
-              <h3 style="margin:0">📚 Integración con Home Assistant (V3-M09) <span class="help-tip" title="Escanea tus integraciones Sungrow, Trydan, BYD, Termo, Galería y Weather.">?</span></h3>
+              <h3 style="margin:0">📚 Integración con Home Assistant <span class="help-tip" title="Escanea tus integraciones Sungrow, Trydan, BYD, Termo, Galería y Weather.">?</span></h3>
               <button type="button" class="btn amber" id="btn-scan-entities">🔍 Escanear entidades HA</button>
             </div>
             <div id="scan-results" style="margin-top:6px"></div>
@@ -957,7 +942,7 @@ class SolarOrchestratorPanel extends HTMLElement {
             </div>
           </div>
 
-          <div class="card c6">
+          <div class="card c12">
             <h3>🚿 Agua caliente garantizada <span class="help-tip" title="El orquestador decide cuándo encender el termo: primero con sol y, si no basta, con la red en las horas más baratas, para que el agua esté caliente a las horas indicadas.">?</span></h3>
             <div class="comfort-form">
               <label class="cf-check" for="chk-comfort"><input id="chk-comfort" data-cfg="heater_comfort_enabled" type="checkbox"> Activar garantía de agua caliente</label>
@@ -1029,13 +1014,6 @@ class SolarOrchestratorPanel extends HTMLElement {
       if (e.target.closest("#btn-toggle-adv")) return;
       this._advOpen = !this._advOpen;
       q("adv-body").hidden = !this._advOpen;
-    });
-    this.shadowRoot.querySelectorAll(".mode-card[data-gmode]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        if (!this._isAdmin()) return;
-        const m = btn.dataset.gmode;
-        this._callService("set_mode", { mode: m, duration_minutes: 60 });
-      });
     });
     q("btn-manual-total").addEventListener("click", async () => {
       const ok = await this._callService("set_mode", { mode: "manual_total", duration_minutes: 60 });
@@ -1383,10 +1361,32 @@ class SolarOrchestratorPanel extends HTMLElement {
           return `<div style="background:hsl(${Math.round(130 - 130 * t)},70%,48%)"></div>`;
         })
         .join("");
-      const tempColor = (t) => (t >= 40 ? "#f97316" : t >= 35 ? "#fbbf24" : "#60a5fa");
-      q("hw-temps").innerHTML = slots
-        .map((sl, i) => `<div style="color:${tempColor(Number(sl.temp_end_c))}">${i % 2 === 0 || slots.length <= 12 ? Math.round(Number(sl.temp_end_c)) + "°" : ""}</div>`)
-        .join("");
+      const temperatures = [plan.temp_now_c, ...slots.map((sl) => sl.temp_end_c)]
+        .map((value) => value == null ? NaN : Number(value));
+      const known = temperatures.filter(Number.isFinite);
+      const low = Math.floor(Math.min(35, ...known) / 5) * 5;
+      const high = Math.ceil(Math.max(45, ...known) / 5) * 5;
+      const x = (i) => 1000 * i / slots.length;
+      const y = (value) => 130 - 120 * (value - low) / (high - low);
+      const curve = temperatures.map((value, i) => {
+        if (!Number.isFinite(value)) return "";
+        const command = Number.isFinite(temperatures[i - 1]) ? "L" : "M";
+        return `${command}${x(i)},${y(value)}`;
+      }).join(" ");
+      const showerMarkers = slots.map((sl, i) => {
+        const window = windowsByHour[String(sl.start).slice(0, 13)];
+        if (!window) return "";
+        const minute = Number(String(window.at).slice(14, 16)) || 0;
+        const startMinute = Number(String(sl.start).slice(14, 16)) || 0;
+        const position = x(i + Math.max(0, minute - startMinute) / (60 - startMinute));
+        return `<line x1="${position}" x2="${position}" y1="10" y2="130" stroke="#38bdf8" stroke-dasharray="4 4" vector-effect="non-scaling-stroke"><title>Ducha ${this._esc(String(window.at).slice(11, 16))}</title></line>`;
+      }).join("");
+      q("hw-scale").textContent = known.length ? `Temperatura prevista · escala ${low}–${high} °C` : "Temperatura prevista no disponible";
+      q("hw-temps").innerHTML = `
+        <path d="M0,10 H1000 M0,70 H1000 M0,130 H1000" stroke="#334155" fill="none" vector-effect="non-scaling-stroke"/>
+        ${showerMarkers}
+        <path d="${curve}" fill="none" stroke="#fb923c" stroke-width="3" vector-effect="non-scaling-stroke"/>
+      `;
       q("hw-lbls").innerHTML = slots
         .map((sl, i) => `<div>${i % 2 === 0 || slots.length <= 12 ? this._esc(hourOf(sl.start)) : ""}</div>`)
         .join("");
@@ -1516,8 +1516,15 @@ class SolarOrchestratorPanel extends HTMLElement {
         const liveStr = String(v.live ?? "—");
         const isOff = liveStr.toLowerCase() === "off";
         const pillCls = v.status === "ok" ? (isOff ? "off" : "ok") : "warn";
-        const pillTxt = v.status === "ok" ? (isOff ? "⚪ Off" : "🟢 OK") : "⚠️ Revisar";
-        return `<tr>
+        const pillTxt = {
+          ok: isOff ? "Encontrada · apagada" : "Encontrada",
+          missing: "No encontrada",
+          incompatible_type: "Tipo incompatible",
+          incompatible_unit: "Unidad incompatible",
+          unavailable: "Valor no disponible",
+          warning: "Varios candidatos",
+        }[v.status] || "Revisar";
+        return `<tr data-scan-ok="${v.status === "ok"}">
           <td><span>${ico}</span> <strong>${this._esc(lbl)}</strong></td>
           <td class="ha-ent-id" title="${this._esc(v.selected || "")}">${this._esc(v.selected || "No encontrada")}</td>
           <td><span class="st-pill ${pillCls}">${pillTxt}</span></td>
@@ -1525,10 +1532,21 @@ class SolarOrchestratorPanel extends HTMLElement {
         </tr>`;
       })
       .join("");
-    el.innerHTML = `<table class="ha-table">
+    const conflicts = this._scan?.conflicts || [];
+    const issues = items.filter(([, result]) => result.status !== "ok").length;
+    el.innerHTML = `<div class="muted">${items.length} funciones · ${issues} por revisar · ${conflicts.length} conflictos con automatizaciones</div>
+      <details class="scan-table">
+      <summary>Ver entidades y diagnóstico</summary>
+      <label class="muted"><input id="scan-issues-only" type="checkbox"> Solo incidencias</label>
+      <table class="ha-table">
       <thead><tr><th>Rol / Función</th><th>Entidad</th><th>Estado</th><th>Valor actual</th></tr></thead>
       <tbody>${rows}</tbody>
-    </table>`;
+    </table>
+    ${conflicts.map((conflict) => `<div class="muted">Conflicto con ${this._esc(conflict.entity_id)}</div>`).join("")}
+    </details>`;
+    el.querySelector("#scan-issues-only").addEventListener("change", (event) => {
+      el.querySelectorAll('[data-scan-ok="true"]').forEach((row) => { row.hidden = event.target.checked; });
+    });
   }
 
   _syncConfigInputs(force = false) {
@@ -1633,7 +1651,6 @@ class SolarOrchestratorPanel extends HTMLElement {
     }
 
     const isEn = this._isEn();
-    setTxt("st-headline", p.human_headline || "—");
     q("st-washer").hidden = !p.washer_suggestion;
     if (p.washer_suggestion) setTxt("st-washer", `🧺 ${p.washer_suggestion}`);
     q("st-storm").hidden = !p.storm_alert;
@@ -1732,13 +1749,33 @@ class SolarOrchestratorPanel extends HTMLElement {
     if (evBar) evBar.style.width = `${Math.min(100, Math.max(0, Number(s.ev_soc || 0)))}%`;
     const semTmw = s.solar_forecast_tomorrow_kwh ?? "—";
     const socFlr = (d.config || {}).house_soc_floor ?? 20;
-    setTxt("st-hero-sub", `🍃 Previsión mañana: ${semTmw} kWh · Reserva actual: ${socFlr}% equilibrada`);
+    const sources = [
+      s.solar_w > 50 && "solar",
+      s.battery_w > 50 && "batería",
+      s.grid_w > 50 && "red",
+    ].filter(Boolean);
+    setTxt("st-headline", sources.length ? `Aporte de ${sources.join(", ")}` : "Situación energética actual");
+    const solarStatus = s.solar_w == null ? "Producción solar sin dato" : s.solar_w > 0 ? `Solar: ${this._fmtW(s.solar_w)}` : "Sin producción fotovoltaica";
+    setTxt("st-hero-sub", `${solarStatus} · Previsión mañana: ${semTmw} kWh`);
+    setTxt("st-grid", gridDir);
+    setTxt("st-battery", batDir);
+    setTxt("st-reserve", `${socFlr}%`);
+    setFlow("svg-l-pool", "svg-c-pool", "svg-t-pool", s.pool_power_w, this._fmtW(s.pool_power_w));
 
     setTxt("val-termo-temp", s.heater_temp_c !== null && s.heater_temp_c !== undefined ? Number(s.heater_temp_c).toFixed(1) : "—");
     setTxt("val-termo-pwr", p.heater_thermostat_idle ? "Reposo termostato" : this._fmtW(s.heater_power_w));
     setTxt("badge-termo-state", p.shower_veto_active ? "🚿 Ducha / Veto" : p.extra_shower_active ? "🚿 Ducha extra" : s.heater_on ? "ON" : "OFF");
     const hLoad = (p.flex_loads || []).find((x) => x.load_id === "heater");
-    setTxt("val-termo-reason", hLoad?.reason || "—");
+    const heaterReason = hLoad?.reason;
+    setTxt("val-termo-reason", heaterReason || "—");
+    const poolMode = d.load_modes?.pool === "active" ? "control activo" : "en observación";
+    const heaterState = s.heater_on ? "Termo encendido" : "Termo apagado";
+    const evState = s.ev_connected ? "Vehículo conectado" : "Vehículo desconectado";
+    const poolReason = p.why_by_device?.pool;
+    setTxt("st-decision", `${heaterState}${heaterReason ? ` · ${heaterReason}` : ""}. ${evState}. Depuradora ${poolMode}${poolReason ? ` · ${poolReason}` : ""}.`);
+    const nextShower = d.heater_plan?.plan?.windows?.[0];
+    q("st-goal").hidden = !nextShower;
+    if (nextShower) setTxt("st-goal", `Próximo objetivo: agua caliente a las ${String(nextShower.at).slice(11, 16)}.`);
 
     setTxt("val-ev-soc", s.ev_soc ?? "—");
     setTxt("val-ev-pwr", this._fmtW(s.ev_power_w));
@@ -1856,7 +1893,6 @@ class SolarOrchestratorPanel extends HTMLElement {
           const c = conflicts.find((x) => x.load === lid);
           const [ico, label, defAuto] = meta[lid];
           const subTxt = c ? `🔒 Conflicto: ${this._esc(c.entity_id)}` : this._esc(defAuto);
-          const nextMode = isActive ? "observing" : "active";
           return `<div class="load-card-row">
             <div class="load-card-left">
               <div class="load-ico">${ico}</div>
@@ -1866,24 +1902,24 @@ class SolarOrchestratorPanel extends HTMLElement {
               </div>
             </div>
             <div class="row">
-              <span class="badge-mode ${isActive ? "active" : ""}">${isActive ? "Activo" : "Observación"}</span>
-              <button type="button" class="sw-toggle ${isActive ? "on" : ""} btn-lm" data-lid="${lid}" data-mode="${nextMode}" aria-label="Alternar ${label}" ${(!isAdmin || (!isActive && c)) ? "disabled" : ""}></button>
+              <select class="btn-lm" data-lid="${lid}" aria-label="Modo de ${label}" ${!isAdmin ? "disabled" : ""}>
+                <option value="observing" ${!isActive ? "selected" : ""}>Observación</option>
+                <option value="active" ${isActive ? "selected" : ""} ${c && !isActive ? "disabled" : ""}>Activo</option>
+              </select>
             </div>
           </div>`;
         })
         .join("");
       glEl.querySelectorAll(".btn-lm").forEach((b) => {
-        b.addEventListener("click", () => this._callService("set_load_mode", { load_id: b.dataset.lid, mode: b.dataset.mode }));
+        b.addEventListener("change", async () => {
+          const requested = b.value;
+          b.disabled = true;
+          const ok = await this._callService("set_load_mode", { load_id: b.dataset.lid, mode: requested });
+          if (!ok) b.value = lm[b.dataset.lid] || "observing";
+          b.disabled = false;
+        });
       });
     }
-
-    this.shadowRoot.querySelectorAll(".mode-card[data-gmode]").forEach((btn) => {
-      const active = btn.dataset.gmode === d.mode;
-      btn.classList.toggle("active", active);
-      btn.disabled = !isAdmin;
-      const chk = btn.querySelector(".mc-chk");
-      if (chk) chk.textContent = active ? "✔" : "";
-    });
 
     if (q("sel-global-mode") && this.shadowRoot.activeElement !== q("sel-global-mode")) {
       q("sel-global-mode").value = d.mode;
