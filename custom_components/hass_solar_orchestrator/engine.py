@@ -2158,9 +2158,11 @@ def evaluate(
                 if shower_veto_active
                 else "Reposo termostato (<100 W)"
                 if state.heater_thermostat_idle
+                else "Garantía de agua caliente"
+                if state.heater_comfort_owned or "heater_comfort_grid" in reasons
                 else "Ciclo protegido activo"
                 if heater_min_on_rem > 0
-                else ("Calentando con excedente" if rec_heater_on else "En espera de excedente")
+                else ("Mantener el termo encendido" if rec_heater_on else "En espera de excedente")
             ),
             power_w=snapshot.heater_power_w,
             min_on_remaining_s=heater_min_on_rem,

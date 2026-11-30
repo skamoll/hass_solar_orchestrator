@@ -1667,16 +1667,57 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
             "weather": ("weather.forecast_casa", "weather."),
             "solar_forecast": ("sem_forecast_tomorrow_kwh",),
         }
+        expected_domains = {
+            "heater_switch": {"switch"},
+            "pool_switch": {"switch"},
+            "ev_connected": {"binary_sensor"},
+            "weather": {"weather"},
+        }
+        expected_units = {
+            "solar_power": {"W", "kW"},
+            "grid_power": {"W", "kW"},
+            "heater_power": {"W", "kW"},
+            "battery_soc": {"%"},
+            "ev_soc": {"%"},
+            "ev_min_amps": {"A"},
+            "heater_temp": {"°C", "°F"},
+            "solar_forecast": {"kWh", "Wh"},
+        }
+
+        def candidate_status(role: str, state) -> str:
+            domain = state.entity_id.split(".", 1)[0]
+            if domain not in expected_domains.get(role, {"sensor", "number"}):
+                return "incompatible_type"
+            unit = str(state.attributes.get("unit_of_measurement", "")).strip()
+            if role in expected_units and unit not in expected_units[role]:
+                return "incompatible_unit"
+            if state.state in ("unknown", "unavailable", "none", ""):
+                return "unavailable"
+            return "ok"
+
         all_states = self.hass.states.async_all()
         roles: dict[str, Any] = {}
+        configured = {**self.entry.data, **self.entry.options}
         for role, pats in role_patterns.items():
+            entity_id = configured.get(f"{role}_entity")
             matches = [st for st in all_states if any(p in st.entity_id.lower() for p in pats)]
-            if not matches:
-                roles[role] = {"status": "missing", "selected": None, "candidates": [], "live": "—"}
+            matches.sort(key=lambda state: candidate_status(role, state) != "ok")
+            best = self.hass.states.get(entity_id) if entity_id else next(iter(matches), None)
+            if best is None:
+                roles[role] = {
+                    "status": "missing",
+                    "selected": entity_id,
+                    "candidates": [state.entity_id for state in matches[:6]],
+                    "live": "—",
+                }
                 continue
-            best = matches[0]
-            valid = best.state not in ("unknown", "unavailable", "none", "")
-            status = "ok" if (valid and len(matches) == 1) else "warning"
+            status = candidate_status(role, best)
+            if (
+                not entity_id
+                and status == "ok"
+                and sum(candidate_status(role, state) == "ok" for state in matches) > 1
+            ):
+                status = "warning"
             unit = str(best.attributes.get("unit_of_measurement", "")).strip()
             roles[role] = {
                 "status": status,
