@@ -132,6 +132,7 @@ from .heater_planner import (
     HeaterLearner,
     HeaterPlan,
     build_heater_plan,
+    format_comfort_times,
     parse_comfort_times,
 )
 from .models import (
@@ -1463,7 +1464,7 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
                     raise ServiceValidationError(
                         "Horas de agua caliente no válidas (formato HH:MM, separadas por comas)."
                     )
-                updates[key] = ",".join(f"{h:02d}:{m:02d}" for h, m in times)
+                updates[key] = format_comfort_times(times)
             else:
                 raise ServiceValidationError(f"Ajuste o valor no válido para {key}.")
         if updates.get("icp_margin_w", self.config.icp_margin_w) >= updates.get(
@@ -1866,10 +1867,9 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
         local_now = snapshot.now.astimezone(dt_util.get_default_time_zone())
         if not plan.grid_heat_now(local_now):
             return snapshot
-        target = min(
-            self.config.heater_comfort_temp_c + COMFORT_MARGIN_C,
-            self._heater.model.max_c - 0.3,
-        )
+        # Stop temperature: the highest need still ahead (e.g. 45 °C for sport days).
+        needs = [w.target_c for w in plan.windows] or [self.config.heater_comfort_temp_c]
+        target = min(max(needs) + COMFORT_MARGIN_C, self._heater.model.max_c - 0.3)
         return replace(snapshot, heater_comfort_heat_now=True, heater_comfort_target_c=target)
 
     def get_heater_plan_payload(self) -> dict[str, Any]:

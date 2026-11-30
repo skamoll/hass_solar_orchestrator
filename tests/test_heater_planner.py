@@ -14,6 +14,7 @@ from custom_components.hass_solar_orchestrator.heater_planner import (
     HeaterLearner,
     HeaterModel,
     build_heater_plan,
+    format_comfort_times,
     parse_comfort_times,
 )
 
@@ -30,7 +31,7 @@ def _plan(now: datetime, **kw):
         "enabled": True,
         "temp_c": 25.0,
         "model": HeaterModel(),
-        "comfort_times": ((7, 0), (20, 0)),
+        "comfort_times": parse_comfort_times("07:00, 20:00"),
         "comfort_temp_c": 40.0,
         "solar_target_c": 48.0,
         "surplus_w_by_hour": {},
@@ -44,8 +45,10 @@ def _plan(now: datetime, **kw):
 
 
 def test_parse_comfort_times() -> None:
-    assert parse_comfort_times("20:00, 07:00;7:00, 25:00, x") == ((7, 0), (20, 0))
+    specs = parse_comfort_times("20:00, 07:00;7:00, 25:00, x, lx 17:00@45, LMXJVSD 9:30, D 8:00@99")
+    assert [str(s) for s in specs] == ["07:00", "09:30", "LX 17:00@45", "20:00"]
     assert parse_comfort_times(None) == ()
+    assert format_comfort_times(specs) == "07:00, 09:30, LX 17:00@45, 20:00"
 
 
 def test_disabled_and_no_data() -> None:
@@ -68,7 +71,7 @@ def test_grid_heating_goes_to_cheapest_latest_hours_before_window() -> None:
     for h in _hours(now, 26):
         if 0 <= h.hour < 8:
             prices[h] = 0.10  # P3
-    plan = _plan(now, temp_c=25.0, price_by_hour=prices, comfort_times=((7, 0),))
+    plan = _plan(now, temp_c=25.0, price_by_hour=prices, comfort_times=parse_comfort_times("07:00"))
     assert plan.status == STATUS_GRID
     grid_steps = [s for s in plan.steps if s.grid]
     assert grid_steps
@@ -84,7 +87,9 @@ def test_grid_heating_goes_to_cheapest_latest_hours_before_window() -> None:
 def test_solar_surplus_is_used_first_and_avoids_grid() -> None:
     now = datetime(2026, 11, 30, 10, 0, tzinfo=TZ)
     surplus = {h: (2000.0 if 11 <= h.hour < 15 else 0.0) for h in _hours(now, 26)}
-    plan = _plan(now, temp_c=25.0, surplus_w_by_hour=surplus, comfort_times=((20, 0),))
+    plan = _plan(
+        now, temp_c=25.0, surplus_w_by_hour=surplus, comfort_times=parse_comfort_times("20:00")
+    )
     assert plan.status == STATUS_OK
     assert plan.grid_kwh == 0
     assert plan.solar_kwh > 1.5
@@ -93,7 +98,7 @@ def test_solar_surplus_is_used_first_and_avoids_grid() -> None:
 
 def test_unknown_or_limited_hours_make_it_at_risk() -> None:
     now = datetime(2026, 11, 30, 19, 30, tzinfo=TZ)  # 30 min before 20:00, water cold
-    plan = _plan(now, temp_c=25.0, comfort_times=((20, 0),))
+    plan = _plan(now, temp_c=25.0, comfort_times=parse_comfort_times("20:00"))
     assert plan.status == STATUS_AT_RISK
     # It still heats now: every available step before the window is used.
     assert plan.grid_heat_now(now + timedelta(minutes=1))
@@ -105,7 +110,7 @@ def test_icp_limit_blocks_grid_heating() -> None:
         now,
         base_load_w_by_hour={h: 5000.0 for h in range(24)},
         import_limit_w=5500.0,
-        comfort_times=((7, 0),),
+        comfort_times=parse_comfort_times("07:00"),
     )
     assert plan.grid_kwh == 0
     assert plan.status == STATUS_AT_RISK
@@ -113,14 +118,14 @@ def test_icp_limit_blocks_grid_heating() -> None:
 
 def test_thermostat_cap_limits_comfort_and_warns() -> None:
     now = datetime(2026, 11, 30, 22, 0, tzinfo=TZ)
-    plan = _plan(now, comfort_temp_c=60.0, comfort_times=((7, 0),))
+    plan = _plan(now, comfort_temp_c=60.0, comfort_times=parse_comfort_times("07:00"))
     assert plan.windows[0].target_c <= HeaterModel().max_c
     assert any("termostato" in w for w in plan.warnings)
 
 
 def test_demand_lowers_prediction_and_triggers_heating() -> None:
     now = datetime(2026, 11, 30, 12, 0, tzinfo=TZ)
-    kw = {"temp_c": 48.0, "comfort_times": ((20, 0),)}
+    kw = {"temp_c": 48.0, "comfort_times": parse_comfort_times("20:00")}
     dry = _plan(now, comfort_temp_c=30.0, **kw)
     wet = _plan(now, comfort_temp_c=30.0, demand_l_by_hour={h: 15.0 for h in range(24)}, **kw)
     assert wet.windows[0].predicted_c < dry.windows[0].predicted_c - 3
@@ -131,7 +136,7 @@ def test_demand_lowers_prediction_and_triggers_heating() -> None:
 
 def test_hourly_aggregation_and_dict() -> None:
     now = datetime(2026, 11, 30, 22, 10, tzinfo=TZ)
-    plan = _plan(now, comfort_times=((7, 0),))
+    plan = _plan(now, comfort_times=parse_comfort_times("07:00"))
     data = plan.as_dict()
     assert data["slots"][0]["start"].startswith("2026-11-30T22:00")
     assert abs(sum(s["fraction"] for s in data["slots"]) - 24.0) < 1e-6
@@ -173,3 +178,16 @@ def test_learner_demand_profile_and_persistence() -> None:
     assert restored.demand_l_by_hour[7] == round(learner.demand_l_by_hour[7], 2)
     assert restored.model.as_dict() == learner.model.as_dict()
     assert HeaterLearner.from_dict({"model": {"power_w": "nan", "max_c": 999}}).model.max_c == 80.0
+
+
+def test_weekday_specific_need_with_its_own_temperature() -> None:
+    # Monday 2026-11-30 10:00: basketball (L, X) at 17:00 needs 45 °C; daily 20:00 at 40 °C.
+    now = datetime(2026, 11, 30, 10, 0, tzinfo=TZ)
+    plan = _plan(now, temp_c=30.0, comfort_times=parse_comfort_times("20:00, LX 17:00@45"))
+    sport = next(w for w in plan.windows if w.at.hour == 17)
+    assert sport.target_c == 45.0 and sport.met and sport.predicted_c >= 45.0
+    # Tuesday: no 17:00 need.
+    tue = _plan(
+        now + timedelta(days=1), temp_c=30.0, comfort_times=parse_comfort_times("LX 17:00@45")
+    )
+    assert all(w.at.hour != 17 or w.at.weekday() != 1 for w in tue.windows)
