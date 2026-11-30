@@ -960,7 +960,7 @@ class SolarOrchestratorPanel extends HTMLElement {
           <div class="card c6">
             <h3>🚿 Agua caliente garantizada <span class="help-tip" title="El orquestador decide cuándo encender el termo: primero con sol y, si no basta, con la red en las horas más baratas, para que el agua esté caliente a las horas indicadas.">?</span></h3>
             <div class="comfort-form">
-              <label class="cf-check"><input id="chk-comfort" data-cfg="heater_comfort_enabled" type="checkbox"> Activar garantía de agua caliente</label>
+              <label class="cf-check" for="chk-comfort"><input id="chk-comfort" data-cfg="heater_comfort_enabled" type="checkbox"> Activar garantía de agua caliente</label>
               <div class="cf-field">
                 <label for="inp-comfort-schedule">Programación semanal (ayudante de HA)</label>
                 <input id="inp-comfort-schedule" data-cfg="heater_comfort_schedule" type="text" placeholder="schedule.agua_caliente">
