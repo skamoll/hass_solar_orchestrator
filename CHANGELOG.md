@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **EV grid assist:** bridges short solar dips with bounded grid power to stop charge/no-charge cycling.
+- **Hourly EV plan (shadow mode, read-only):** new `planner.py` builds a 24 h, explainable plan to reach the EV target SoC by the target time — free solar first (respecting the charger minimum current), then the cheapest grid hours within the ICP limit. It never actuates.
+  - Parses hourly PV forecasts (Solcast `detailedHourly`/`detailedForecast`, Open-Meteo/Forecast.Solar `wh_period`/`watts`) and hourly prices (PVPC `price_XXh`, Nord Pool `raw_today`/`raw_tomorrow`, generic lists) with unit normalization (€/kWh, c€/kWh, €/MWh) and DST-safe hour grids.
+  - Learns the house base load per hour of day and scores each closed hour (planned vs. real EV energy, forecast vs. real PV) to report shadow accuracy; both persist across restarts.
+  - New sensors `ev_hourly_plan` (diagnostic) and `ev_plan_grid_energy`; new options `ev_battery_kwh` and `solar_hourly_forecast_entities`.
+- **Panel:** "Plan del VE · próximas horas" timeline card (solar/grid EV energy per hour, PV forecast, price strip, KPIs and shadow accuracy), plus refreshed panel visuals and assets.
+
 ## [0.3.2] - 2026-11-26
 
 ### Fixed

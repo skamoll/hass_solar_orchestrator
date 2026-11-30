@@ -33,6 +33,7 @@ from .const import (
     CONF_CLOUD_BATTERY_SOC_ENTITY,
     CONF_CLOUD_GRID_POWER_ENTITY,
     CONF_CLOUD_PV_POWER_ENTITY,
+    CONF_EV_BATTERY_KWH,
     CONF_EV_CHARGING_ENTITY,
     CONF_EV_CONNECTED_ENTITY,
     CONF_EV_CURRENT_ENTITY,
@@ -74,11 +75,13 @@ from .const import (
     CONF_POOL_START_EXPORT_W,
     CONF_POOL_SWITCH_ENTITY,
     CONF_SOLAR_FORECAST_ENTITY,
+    CONF_SOLAR_HOURLY_FORECAST_ENTITIES,
     CONF_SOLAR_POWER_ENTITY,
     CONF_STALE_TIMEOUT_SECONDS,
     CONF_TARIFF_PRICE_ENTITY,
     CONF_WEATHER_ENTITY,
     DEFAULT_BATTERY_SLACK_W,
+    DEFAULT_EV_BATTERY_KWH,
     DEFAULT_EV_GRID_ASSIST_BLOCK_P1,
     DEFAULT_EV_GRID_ASSIST_ENABLED,
     DEFAULT_EV_GRID_ASSIST_FALLING_W_PER_MIN,
@@ -157,6 +160,10 @@ def _entity_schema(defaults: dict[str, Any] | None = None) -> vol.Schema:
         if d.get(key):
             marker.description = {"suggested_value": d[key]}
         fields[marker] = EntitySelector(EntitySelectorConfig(domain=domains) if domains else {})
+    hourly_marker = vol.Optional(CONF_SOLAR_HOURLY_FORECAST_ENTITIES)
+    if d.get(CONF_SOLAR_HOURLY_FORECAST_ENTITIES):
+        hourly_marker.description = {"suggested_value": d[CONF_SOLAR_HOURLY_FORECAST_ENTITIES]}
+    fields[hourly_marker] = EntitySelector(EntitySelectorConfig(domain="sensor", multiple=True))
     fields[vol.Optional(CONF_EV_MODE_SERVICE, default=d.get(CONF_EV_MODE_SERVICE, ""))] = (
         TextSelector(TextSelectorConfig(type=TextSelectorType.TEXT))
     )
@@ -422,6 +429,18 @@ class SolarOrchestratorOptionsFlow(OptionsFlow):
                         step=0.01,
                         mode=NumberSelectorMode.BOX,
                         unit_of_measurement="EUR/kWh",
+                    )
+                ),
+                vol.Required(
+                    CONF_EV_BATTERY_KWH,
+                    default=float(src.get(CONF_EV_BATTERY_KWH, DEFAULT_EV_BATTERY_KWH)),
+                ): NumberSelector(
+                    NumberSelectorConfig(
+                        min=5.0,
+                        max=200.0,
+                        step=0.5,
+                        mode=NumberSelectorMode.BOX,
+                        unit_of_measurement="kWh",
                     )
                 ),
                 vol.Required(

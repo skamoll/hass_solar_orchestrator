@@ -505,3 +505,39 @@ async def test_cloud_fallback_stale_cannot_enable_starts_and_marks_unavailable(m
     assert panel["snapshot"]["telemetry_source"] == "unavailable"
     assert panel["snapshot"]["telemetry_status"] == "degraded"
     assert panel["snapshot"]["cloud_fallback"] is False
+
+
+async def test_hourly_plan_is_shadow_only_and_persisted(make_coordinator):
+    from custom_components.hass_solar_orchestrator.const import (
+        CONF_EV_CONNECTED_ENTITY,
+        CONF_EV_SOC_ENTITY,
+        CONF_SOLAR_HOURLY_FORECAST_ENTITIES,
+    )
+
+    coord, report = make_coordinator()
+    coord.entry.data[CONF_EV_CONNECTED_ENTITY] = "binary_sensor.ev_plugged"
+    coord.entry.data[CONF_EV_SOC_ENTITY] = "sensor.ev_soc"
+    coord.entry.data[CONF_SOLAR_HOURLY_FORECAST_ENTITIES] = ["sensor.pv_today"]
+    report("binary_sensor.ev_plugged", "on")
+    report("sensor.ev_soc", "50", "%")
+    tz = integration.dt_util.get_default_time_zone()
+    base = NOW.astimezone(tz).replace(minute=0)
+    report("sensor.pv_today", "20", "kWh")
+    coord.hass.states.get("sensor.pv_today").attributes["detailedHourly"] = [
+        {"period_start": (base + timedelta(hours=i)).isoformat(), "pv_estimate": 5.0}
+        for i in range(10)
+    ]
+    coord.config.mode = OperatingMode.OBSERVING
+
+    await coord._async_update_data()
+
+    payload = coord.get_hourly_plan_payload()
+    assert payload["mode"] == "shadow"
+    assert payload["plan"]["status"] in ("solar_only", "solar_plus_grid", "at_risk")
+    assert payload["plan"]["solar_kwh"] > 0
+    # The planner must never actuate: in observing mode no service calls happen.
+    coord.hass.services.async_call.assert_not_awaited()
+    await coord.async_save_state()
+    saved = coord._store.async_save.await_args.args[0]
+    assert "planner_base_load_w" in saved
+    assert "planner_shadow_history" in saved
