@@ -745,3 +745,39 @@ def test_conflicts_only_for_automations_acting_on_the_load(make_coordinator):
         "automation.legacy_no_raw",
         "automation.nested_heater",
     }
+
+
+async def test_comfort_schedule_helper_drives_the_plan(make_coordinator):
+    from custom_components.hass_solar_orchestrator.const import CONF_HEATER_TEMP_ENTITY
+
+    coord, report = make_coordinator()
+    coord.entry.data[CONF_HEATER_TEMP_ENTITY] = "sensor.water"
+    report("sensor.water", "30", "°C")
+    report("schedule.agua_caliente", "off")
+    tz = integration.dt_util.get_default_time_zone()
+    soon = NOW.astimezone(tz) + timedelta(hours=2)
+    day = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")[
+        soon.weekday()
+    ]
+    blocks = {
+        "schedule.agua_caliente": {
+            day: [{"from": f"{soon:%H:%M}:00", "to": "23:59:00", "data": {"temperatura": 44}}]
+        }
+    }
+    coord.hass.services.async_call = AsyncMock(return_value=blocks)
+    await coord.async_save_settings(
+        {"heater_comfort_enabled": True, "heater_comfort_schedule": "schedule.agua_caliente"}
+    )
+    await coord._async_update_data()
+    payload = coord.get_heater_plan_payload()
+    assert payload["comfort_source"] == "schedule.agua_caliente"
+    assert payload["plan"]["windows"][0]["target_c"] == 44.0
+    coord.hass.services.async_call.assert_any_await(
+        "schedule",
+        "get_schedule",
+        {"entity_id": "schedule.agua_caliente"},
+        blocking=True,
+        return_response=True,
+    )
+    with pytest.raises(ServiceValidationError):
+        await coord.async_save_settings({"heater_comfort_schedule": "switch.not_a_schedule"})

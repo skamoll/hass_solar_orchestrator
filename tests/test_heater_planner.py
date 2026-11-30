@@ -205,3 +205,24 @@ def test_weekday_specific_need_with_its_own_temperature() -> None:
         now + timedelta(days=1), temp_c=30.0, comfort_times=parse_comfort_times("LX 17:00@45")
     )
     assert all(w.at.hour != 17 or w.at.weekday() != 1 for w in tue.windows)
+
+
+def test_specs_from_ha_schedule_helper() -> None:
+    from custom_components.hass_solar_orchestrator.heater_planner import specs_from_schedule
+
+    schedule = {
+        "monday": [
+            {"from": "07:00:00", "to": "08:00:00"},
+            {"from": "19:00:00", "to": "20:00:00", "data": {"temperatura": 45}},
+        ],
+        "tuesday": [{"from": "07:30:00", "to": "08:00:00", "data": {"temp": "bad"}}],
+        "sunday": [{"from": "25:00:00", "to": "26:00:00"}, "junk"],
+        "wednesday": "junk",
+    }
+    specs = specs_from_schedule(schedule)
+    assert [str(s) for s in specs] == ["L 07:00", "M 07:30", "L 19:00@45"]
+    assert specs_from_schedule(None) == ()
+    # A Monday plan sees both Monday blocks, with the 45 °C one at 19:00.
+    now = datetime(2026, 11, 30, 10, 0, tzinfo=TZ)
+    plan = _plan(now, temp_c=30.0, comfort_times=specs)
+    assert [(w.at.hour, w.target_c) for w in plan.windows] == [(19, 45.0), (7, 40.0)]

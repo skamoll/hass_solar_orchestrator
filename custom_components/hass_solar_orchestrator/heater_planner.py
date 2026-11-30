@@ -411,6 +411,41 @@ def parse_comfort_times(raw: str | Sequence[str] | None) -> tuple[ComfortSpec, .
     return tuple(sorted(out))
 
 
+_SCHEDULE_DAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+_TEMP_KEYS = ("temperatura", "temperature", "temp", "temp_c")
+
+
+def specs_from_schedule(schedule: Mapping[str, Any] | None) -> tuple[ComfortSpec, ...]:
+    """Comfort needs from a Home Assistant ``schedule`` helper (``schedule.get_schedule``).
+
+    Each block means "hot water from its start time on that weekday"; an optional block
+    datum ``temperatura`` (or ``temperature``/``temp``) sets its own temperature.
+    """
+    if not isinstance(schedule, Mapping):
+        return ()
+    out: set[ComfortSpec] = set()
+    for weekday, day in enumerate(_SCHEDULE_DAYS):
+        blocks = schedule.get(day)
+        if not isinstance(blocks, list):
+            continue
+        for block in blocks:
+            if not isinstance(block, Mapping):
+                continue
+            start = str(block.get("from", ""))
+            try:
+                hh, mm = (int(x) for x in start.split(":")[:2])
+            except ValueError:
+                continue
+            if not (0 <= hh <= 23 and 0 <= mm <= 59):
+                continue
+            data = block.get("data") if isinstance(block.get("data"), Mapping) else {}
+            temp = next((_num(data[k]) for k in _TEMP_KEYS if k in data), None)
+            if temp is not None and not 30.0 <= temp <= 75.0:
+                temp = None
+            out.add(ComfortSpec(hh, mm, (weekday,), temp))
+    return tuple(sorted(out))
+
+
 def format_comfort_times(specs: Sequence[ComfortSpec]) -> str:
     return ", ".join(str(s) for s in specs)
 

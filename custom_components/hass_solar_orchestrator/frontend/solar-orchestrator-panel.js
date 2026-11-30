@@ -750,7 +750,8 @@ class SolarOrchestratorPanel extends HTMLElement {
               </div>
               <div class="hp-kpis" id="hw-kpis"></div>
             </div>
-            <div class="muted" id="hw-model" style="margin-top:8px;font-size:12px"></div>
+            <div class="muted" id="hw-times" style="margin-top:8px;font-size:12px"></div>
+            <div class="muted" id="hw-model" style="margin-top:4px;font-size:12px"></div>
             <div class="hp-warn" id="hw-warn"></div>
           </div>
 
@@ -947,11 +948,15 @@ class SolarOrchestratorPanel extends HTMLElement {
                 <div class="inp-unit"><input id="inp-comfort-times" data-cfg="heater_comfort_times" type="text" placeholder="07:00, 20:00, LX 17:00@45" title="HH:MM separadas por comas. Días opcionales (L M X J V S D) y temperatura propia con @: «LX 17:00@45» = lunes y miércoles a las 17:00 a 45 °C." style="width:220px"></div>
               </div>
               <div class="limit-box">
+                <label for="inp-comfort-schedule">Programación semanal (HA)</label>
+                <div class="inp-unit"><input id="inp-comfort-schedule" data-cfg="heater_comfort_schedule" type="text" placeholder="schedule.agua_caliente" style="width:190px"><button class="btn" id="btn-edit-schedule" title="Abrir el editor visual de la semana">✏️ Editar semana</button></div>
+              </div>
+              <div class="limit-box">
                 <label for="inp-comfort-temp">Temperatura mínima</label>
                 <div class="inp-unit"><input id="inp-comfort-temp" data-cfg="heater_comfort_temp_c" type="number" min="30" max="65"><span class="muted">°C</span></div>
               </div>
             </div>
-            <div class="muted" style="font-size:12px;margin-top:8px">«Temp. objetivo termo» es el máximo hasta el que se llena con sol (batería térmica). Las automatizaciones de HA que encienden el termo deben desactivarse para no competir.</div>
+            <div class="muted" style="font-size:12px;margin-top:8px">Con una programación semanal de HA (Ajustes → Dispositivos → Ayudantes → Programación), cada bloque significa «agua caliente desde esa hora»; añade el dato <code>temperatura: 45</code> a un bloque para pedir más temperatura. Si está vacía se usan las «Horas de ducha». «Temp. objetivo termo» es el máximo hasta el que se llena con sol (batería térmica). Las automatizaciones de HA que encienden el termo deben desactivarse para no competir.</div>
           </div>
 
           <div class="card c12">
@@ -1103,6 +1108,15 @@ class SolarOrchestratorPanel extends HTMLElement {
         btn.disabled = !this._isAdmin();
         btn.textContent = "🔍 Escanear entidades HA";
       }
+    });
+    q("btn-edit-schedule").addEventListener("click", () => {
+      const entityId = (q("inp-comfort-schedule").value || this._snapshot?.config?.heater_comfort_schedule || "").trim();
+      if (!entityId.startsWith("schedule.")) {
+        window.history.pushState(null, "", "/config/helpers");
+        window.dispatchEvent(new CustomEvent("location-changed"));
+        return;
+      }
+      this.dispatchEvent(new CustomEvent("hass-more-info", { detail: { entityId }, bubbles: true, composed: true }));
     });
     q("btn-toggle-adv").addEventListener("click", () => {
       this._advOpen = !this._advOpen;
@@ -1308,6 +1322,8 @@ class SolarOrchestratorPanel extends HTMLElement {
     const mode = q("hw-mode");
     mode.textContent = !hw?.enabled ? "⏸ Desactivada" : active ? "⚡ Controla el termo" : "🛡️ Sombra";
     mode.className = `pill ${hw?.enabled && active ? "optimal" : "shadow"}`;
+    const src = hw?.comfort_source && hw.comfort_source !== "texto" ? `programación ${hw.comfort_source}` : "horas de ducha";
+    q("hw-summary").title = `Necesidades (${src}): ${hw?.comfort_times || "—"}`;
     q("hw-summary").textContent = plan?.summary || (hw?.enabled ? "El plan aparecerá en unos minutos." : "Activa la garantía en Configuración → Agua caliente garantizada.");
 
     const slots = plan?.slots || [];
@@ -1375,7 +1391,9 @@ class SolarOrchestratorPanel extends HTMLElement {
     q("hw-model").textContent = m
       ? `Modelo aprendido del termo: ${fmt(m.power_w, 0)} W · ${fmt(m.cap_kwh_per_c, 3)} kWh/°C (${fmt(((m.power_w / 1000) / m.cap_kwh_per_c), 1)} °C/h) · pérdidas ${fmt(m.ua_w_per_k, 2)} W/K · corte termostato ${fmt(m.max_c)} °C · ambiente ${fmt(m.ambient_c)} °C`
       : "";
-    q("hw-warn").innerHTML = (plan?.warnings || []).map((w) => `⚠️ ${this._esc(w)}`).join("<br>");
+    const warns = [hw?.comfort_schedule_error, ...(plan?.warnings || [])].filter(Boolean);
+    q("hw-warn").innerHTML = warns.map((w) => `⚠️ ${this._esc(w)}`).join("<br>");
+    q("hw-times").textContent = hw?.comfort_times ? `🗓️ Agua caliente (${src}): ${hw.comfort_times}` : "";
   }
 
   _renderScan() {

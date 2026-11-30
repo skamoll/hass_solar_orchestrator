@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-11-30
+
+### Added
+- **Visual weekly schedule for hot water** using Home Assistant's native Schedule helper (Settings → Helpers → Schedule), reusable by any automation: each block means "hot water from this time on that weekday"; an optional block datum `temperatura: 45` sets its own temperature. Read via `schedule.get_schedule` every 5 min and on settings change. New setting `heater_comfort_schedule`; when empty, the text shower times are used.
+- Panel: schedule field with an "✏️ Editar semana" button that opens HA's visual week editor; the plan card shows where the shower times come from.
+
 ## [0.5.3] - 2026-11-30
 
 ### Fixed
