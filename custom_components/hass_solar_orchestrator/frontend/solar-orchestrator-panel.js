@@ -468,6 +468,17 @@ class SolarOrchestratorPanel extends HTMLElement {
         .hp-kpis > div { padding: 7px 9px; border-radius: 8px; background: rgba(128,128,128,0.08); }
         .hp-kpis strong { display: block; font-size: 15px; color: var(--primary-text-color, #f8fafc); }
         .hp-warn { margin-top: 8px; font-size: 12px; color: #fbbf24; }
+        .wk { margin-top: 10px; cursor: pointer; border-radius: 10px; padding: 8px 10px; background: rgba(128,128,128,0.06); }
+        .wk:hover { background: rgba(128,128,128,0.12); }
+        .wk-row { display: grid; grid-template-columns: 34px 1fr; align-items: center; gap: 6px; height: 22px; }
+        .wk-day { font-size: 11px; color: #94a3b8; font-weight: 600; }
+        .wk-day.today { color: #f59e0b; }
+        .wk-track { position: relative; height: 16px; border-radius: 4px; background: rgba(148,163,184,0.10); }
+        .wk-hours { display: grid; grid-template-columns: 34px 1fr; gap: 6px; }
+        .wk-hours > div:last-child { position: relative; height: 14px; font-size: 10px; color: #64748b; }
+        .wk-blk { position: absolute; top: 0; bottom: 0; border-radius: 4px; background: rgba(249,115,22,0.75); font-size: 10px; color: #fff; overflow: hidden; white-space: nowrap; padding-left: 3px; line-height: 16px; }
+        .wk-blk.hot { background: rgba(239,68,68,0.85); }
+        .wk-now { position: absolute; top: -2px; bottom: -2px; width: 2px; background: #38bdf8; }
         .sem-lbls { display: flex; gap: 12px; padding: 5px 8px 0 8px; font-size: 11px; color: #94a3b8; }
         .sem-lbls > div { flex: 1; text-align: center; }
         input, select {
@@ -750,6 +761,7 @@ class SolarOrchestratorPanel extends HTMLElement {
               </div>
               <div class="hp-kpis" id="hw-kpis"></div>
             </div>
+            <div class="wk" id="hw-week" title="Pulsa para editar la semana en Home Assistant" hidden></div>
             <div class="muted" id="hw-times" style="margin-top:8px;font-size:12px"></div>
             <div class="muted" id="hw-model" style="margin-top:4px;font-size:12px"></div>
             <div class="hp-warn" id="hw-warn"></div>
@@ -1109,15 +1121,8 @@ class SolarOrchestratorPanel extends HTMLElement {
         btn.textContent = "🔍 Escanear entidades HA";
       }
     });
-    q("btn-edit-schedule").addEventListener("click", () => {
-      const entityId = (q("inp-comfort-schedule").value || this._snapshot?.config?.heater_comfort_schedule || "").trim();
-      if (!entityId.startsWith("schedule.")) {
-        window.history.pushState(null, "", "/config/helpers");
-        window.dispatchEvent(new CustomEvent("location-changed"));
-        return;
-      }
-      this.dispatchEvent(new CustomEvent("hass-more-info", { detail: { entityId }, bubbles: true, composed: true }));
-    });
+    q("btn-edit-schedule").addEventListener("click", () => this._openScheduleEditor());
+    q("hw-week").addEventListener("click", () => this._openScheduleEditor());
     q("btn-toggle-adv").addEventListener("click", () => {
       this._advOpen = !this._advOpen;
       q("adv-body").hidden = !this._advOpen;
@@ -1393,7 +1398,54 @@ class SolarOrchestratorPanel extends HTMLElement {
       : "";
     const warns = [hw?.comfort_schedule_error, ...(plan?.warnings || [])].filter(Boolean);
     q("hw-warn").innerHTML = warns.map((w) => `⚠️ ${this._esc(w)}`).join("<br>");
+    this._renderWeek(hw);
     q("hw-times").textContent = hw?.comfort_times ? `🗓️ Agua caliente (${src}): ${hw.comfort_times}` : "";
+  }
+
+  _openScheduleEditor() {
+    const entityId = (this._snapshot?.config?.heater_comfort_schedule || "").trim();
+    if (!entityId.startsWith("schedule.")) {
+      window.history.pushState(null, "", "/config/helpers");
+      window.dispatchEvent(new CustomEvent("location-changed"));
+      return;
+    }
+    this.dispatchEvent(new CustomEvent("hass-more-info", { detail: { entityId }, bubbles: true, composed: true }));
+  }
+
+  _renderWeek(hw) {
+    const el = this.shadowRoot.getElementById("hw-week");
+    if (!el) return;
+    const sched = hw?.comfort_schedule || {};
+    const days = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
+    const labels = ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"];
+    if (!hw?.comfort_source || hw.comfort_source === "texto" || !Object.keys(sched).length) {
+      el.hidden = true;
+      return;
+    }
+    el.hidden = false;
+    const toMin = (t) => {
+      const [h, m] = String(t || "0:0").split(":").map(Number);
+      return (h || 0) * 60 + (m || 0);
+    };
+    const now = new Date();
+    const todayIdx = (now.getDay() + 6) % 7;
+    const nowPct = ((now.getHours() * 60 + now.getMinutes()) / 1440) * 100;
+    const rows = days.map((d, i) => {
+      const blocks = (sched[d] || []).map((b) => {
+        const from = toMin(b.from);
+        let to = toMin(b.to);
+        if (to <= from) to = 1440;
+        const temp = b.data && (b.data.temperatura ?? b.data.temperature ?? b.data.temp);
+        const left = (from / 1440) * 100;
+        const width = Math.max(0.8, ((to - from) / 1440) * 100);
+        const label = `${String(b.from).slice(0, 5)}${temp ? " · " + temp + "°" : ""}`;
+        return `<div class="wk-blk ${temp ? "hot" : ""}" style="left:${left}%;width:${width}%" title="${this._esc(label + " – " + String(b.to).slice(0, 5))}">${this._esc(label)}</div>`;
+      }).join("");
+      const nowMark = i === todayIdx ? `<div class="wk-now" style="left:${nowPct}%"></div>` : "";
+      return `<div class="wk-row"><div class="wk-day ${i === todayIdx ? "today" : ""}">${labels[i]}</div><div class="wk-track">${blocks}${nowMark}</div></div>`;
+    }).join("");
+    const ticks = [0, 6, 12, 18, 24].map((h) => `<span style="position:absolute;left:${(h / 24) * 100}%;transform:translateX(${h === 24 ? "-100%" : h === 0 ? "0" : "-50%"})">${h}h</span>`).join("");
+    el.innerHTML = `<div class="row" style="justify-content:space-between;margin-bottom:6px"><strong style="font-size:13px">🗓️ Semana de agua caliente</strong><span class="muted" style="font-size:12px">✏️ Pulsa para editar</span></div>${rows}<div class="wk-hours"><div></div><div>${ticks}</div></div>`;
   }
 
   _renderScan() {

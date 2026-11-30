@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.2] - 2026-11-30
+
+### Added
+- Panel: visible weekly grid of the hot-water schedule (Mon–Sun × 24 h, blocks with their temperature, today and current time highlighted) in the heater plan card; click it to open Home Assistant's schedule editor.
+
 ## [0.6.1] - 2026-11-30
 
 ### Changed
