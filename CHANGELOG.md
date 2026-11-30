@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-01
+
+### Added
+- **Hot-water comfort guarantee (the orchestrator decides when the water heater runs):** a learned thermal model of the heater (`heater_planner.py`: power, kWh/°C, standby loss UA, thermostat cut-off, ambient and hourly hot-water demand, persisted) plans 24 h in 15-min steps so the water is at least the comfort temperature at every configured shower time: free solar surplus first (filling up to the solar target as thermal storage), then grid heating in the cheapest and latest steps, within the ICP limit.
+  - Engine: new comfort directive (`heater_comfort_heat_now`) turns the heater on from the grid only when requested and safe (ICP headroom, blocked/quarantine/external override, min-off time, load mode); comfort heating is not shed for grid import or pre-empted by other solar loads, but ICP overload still cuts it.
+  - Fail-safes: no directive without a fresh plan and a water temperature reported in the last 30 min; a comfort run ends when the appliance thermostat cuts, and is capped at 4 h with an alert and a 2 h lockout.
+  - Settings (panel → Configuración → Agua caliente garantizada): enable, shower times (`07:00,20:00`), minimum temperature.
+  - Panel card "Plan del termo" (predicted water temperature per hour, solar/grid heating, expected draws, price strip, shower times, learned model) and sensors `heater_comfort_plan` and `heater_next_comfort_temp`.
+- Study of the Junkers Elacell Excellence ES 120-5E with 30 days of real data: `docs/termo-junkers-elacell-es120-5e.md`.
+
 ## [0.4.2] - 2026-11-30
 
 ### Fixed

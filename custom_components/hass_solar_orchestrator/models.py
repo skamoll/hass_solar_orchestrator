@@ -132,6 +132,10 @@ class EnergySnapshot:
     heater_power_sample_time: datetime | None = None
     heater_flow_l_min: float | None = None
     heater_daily_water_l: float | None = None
+    # Comfort planner directive (advisory input from the coordinator's heater plan):
+    # grid heating is allowed right now to guarantee hot water at a comfort time.
+    heater_comfort_heat_now: bool = False
+    heater_comfort_target_c: float | None = None
 
     pool_on: bool = False
     pool_power_w: float | None = None
@@ -197,6 +201,11 @@ class OrchestratorConfig:
     heater_hold_seconds: int = DEFAULT_HEATER_HOLD_SECONDS
     heater_min_on_seconds: int = DEFAULT_HEATER_MIN_ON_SECONDS
     heater_min_off_seconds: int = DEFAULT_HEATER_MIN_OFF_SECONDS
+    heater_comfort_enabled: bool = False
+    heater_comfort_times: str = "07:00,20:00"
+    heater_comfort_temp_c: float = 40.0
+    heater_comfort_max_minutes: int = 240  # one comfort run never exceeds this (no-progress guard)
+    heater_comfort_lockout_minutes: int = 120
 
     pool_enabled: bool = True
     pool_nominal_w: float = DEFAULT_POOL_NOMINAL_W
@@ -272,6 +281,8 @@ class OrchestratorState:
 
     degraded: bool = False
     heater_solar_owned: bool = False
+    heater_comfort_owned: bool = False  # started by the comfort guarantee (grid allowed)
+    heater_comfort_lockout_until: datetime | None = None
     pool_solar_owned: bool = False
     pool_manual_blocked_today: bool = False
     pool_minutes_today: float = 0.0

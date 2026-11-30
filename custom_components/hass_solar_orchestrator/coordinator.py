@@ -10,7 +10,7 @@ import re
 import time
 from collections import deque
 from collections.abc import Callable
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -127,6 +127,13 @@ from .engine import (
     is_forbidden_entity,
     manual_20td_period,
 )
+from .heater_planner import (
+    COMFORT_MARGIN_C,
+    HeaterLearner,
+    HeaterPlan,
+    build_heater_plan,
+    parse_comfort_times,
+)
 from .models import (
     CONF_POOL_SEASON_ENABLED,
     CONF_POOL_SEASON_END,
@@ -202,6 +209,7 @@ _UNTIL_TIMESTAMP_STATE_FIELDS: tuple[str, ...] = (
     "heater_external_override_until",
     "pool_external_override_until",
     "shower_veto_until",
+    "heater_comfort_lockout_until",
 )
 
 # Boot-scoped timestamps intentionally reset on restart (e.g. BOOT_GRACE).
@@ -218,6 +226,7 @@ _BOOL_SETTINGS = (
     "pool_season_enabled",
     "quiet_hours_enabled",
     "ev_allow_grid_topup",
+    "heater_comfort_enabled",
 )
 _MONTH_DAY_SETTINGS = ("pool_season_start", "pool_season_end")
 _NUMBER_SETTINGS = {
@@ -228,6 +237,7 @@ _NUMBER_SETTINGS = {
     "ev_max_amps": (6, 32),
     "battery_slack_w": (0, 600),
     "heater_target_temp_c": (30, 75),
+    "heater_comfort_temp_c": (30, 65),
     "pool_daily_max_minutes": (0, 720),
     **dict.fromkeys(
         ("tariff_p1_eur", "tariff_p2_eur", "tariff_p3_eur", "export_comp_eur"),
@@ -255,6 +265,7 @@ def _parse_dt(raw: Any) -> datetime | None:
         return None
 
 
+_HEATER_TEMP_MAX_AGE = timedelta(minutes=30)
 _ENERGY_FORECAST_DOMAINS = frozenset(
     {"forecast_solar", "solcast_solar", "open_meteo_solar_forecast"}
 )
@@ -303,6 +314,9 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
         self._hourly_plan_at: datetime | None = None
         self._base_load = BaseLoadLearner()
         self._shadow = ShadowTracker()
+        # Water-heater thermal model + hot-water comfort plan (drives the engine directive).
+        self._heater = HeaterLearner()
+        self.heater_plan: HeaterPlan | None = None
         # Hourly PV forecast from HA energy platforms (Forecast.Solar, Solcast, Open-Meteo…).
         self._energy_pv: dict[datetime, float] = {}
         self._energy_pv_at: datetime | None = None
@@ -459,6 +473,7 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
                 *_CLOCK_SETTINGS,
                 *_MONTH_DAY_SETTINGS,
                 "tariff_mode",
+                "heater_comfort_times",
             )
             if key in raw
         }
@@ -528,6 +543,7 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
         self.runtime_state = OrchestratorState(
             started_at=now,
             heater_solar_owned=raw.get("heater_solar_owned") is True,
+            heater_comfort_owned=raw.get("heater_comfort_owned") is True,
             pool_solar_owned=raw.get("pool_solar_owned") is True,
             pool_manual_blocked_today=bool(raw.get("pool_manual_blocked_today", False)),
             pool_minutes_today=_finite_float(raw.get("pool_minutes_today")) or 0.0,
@@ -568,6 +584,7 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
         self._expected_pool_on = (
             raw.get("expected_pool_on") if isinstance(raw.get("expected_pool_on"), bool) else None
         )
+        self._heater = HeaterLearner.from_dict(raw.get("heater_learner"))
         base_load = raw.get("planner_base_load_w")
         if isinstance(base_load, dict):
             self._base_load = BaseLoadLearner(initial=base_load)
@@ -595,6 +612,11 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
             "ev_target_soc": self.config.ev_target_soc,
             "ev_max_amps": self.config.ev_max_amps,
             "heater_target_temp_c": self.config.heater_target_temp_c,
+            "heater_comfort_enabled": self.config.heater_comfort_enabled,
+            "heater_comfort_times": self.config.heater_comfort_times,
+            "heater_comfort_temp_c": self.config.heater_comfort_temp_c,
+            "heater_learner": self._heater.as_dict(),
+            "heater_comfort_owned": self.runtime_state.heater_comfort_owned,
             "pool_daily_max_minutes": self.config.pool_daily_max_minutes,
             "pool_season_enabled": self.config.pool_season_enabled,
             "pool_season_start": self.config.pool_season_start,
@@ -1155,6 +1177,7 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
             self._record_blackbox("override", "Carga inmediata del VE finalizada", target="ev")
         self._check_w_return_and_external(snapshot)
         previous_state = self.runtime_state
+        snapshot = self._with_heater_directive(snapshot)
         plan, next_state = evaluate(snapshot, self.config, previous_state)
         # Publish observations immediately, but commit switch-related transitions only
         # when the corresponding HA service actually returns successfully.
@@ -1434,6 +1457,13 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
                 and value in ("manual_20td", "sensor", "conservative")
             ):
                 updates[key] = value.strip() if key in _MONTH_DAY_SETTINGS else value
+            elif key == "heater_comfort_times" and isinstance(value, str):
+                times = parse_comfort_times(value)
+                if value.strip() and not times:
+                    raise ServiceValidationError(
+                        "Horas de agua caliente no válidas (formato HH:MM, separadas por comas)."
+                    )
+                updates[key] = ",".join(f"{h:02d}:{m:02d}" for h, m in times)
             else:
                 raise ServiceValidationError(f"Ajuste o valor no válido para {key}.")
         if updates.get("icp_margin_w", self.config.icp_margin_w) >= updates.get(
@@ -1657,6 +1687,17 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
                 return None
             return value
 
+        heater_ts = snapshot.heater_power_sample_time
+        self._heater.observe(
+            local_now,
+            snapshot.heater_temp_c if self._heater_temp_fresh(now) else None,
+            _fresh(snapshot.heater_power_w, heater_ts)
+            if heater_ts is not None
+            else snapshot.heater_power_w,
+            snapshot.heater_flow_l_min,
+            snapshot.heater_on,
+        )
+
         closed = self._shadow.observe(
             local_now,
             _fresh(snapshot.ev_power_w, snapshot.ev_sample_time),
@@ -1735,6 +1776,29 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
             import_limit_w=max(0.0, cfg.contracted_power_w - cfg.icp_margin_w),
         )
 
+        # Hot-water comfort plan: PV surplus left after house base load and the EV plan.
+        ev_solar = {
+            sl.start: sl.ev_solar_kwh / max(sl.fraction, 1e-6) for sl in self.hourly_plan.slots
+        }
+        surplus_w: dict[datetime, float] = {}
+        for hour, kwh in pv_series.items():
+            base = self._base_load.by_hour.get(hour.astimezone(tz).hour, 400.0)
+            surplus_w[hour] = max(0.0, kwh * 1000.0 - base - ev_solar.get(hour, 0.0) * 1000.0)
+        self.heater_plan = build_heater_plan(
+            local_now,
+            enabled=cfg.heater_comfort_enabled and cfg.heater_enabled,
+            temp_c=snapshot.heater_temp_c if self._heater_temp_fresh(now) else None,
+            model=self._heater.model,
+            comfort_times=parse_comfort_times(cfg.heater_comfort_times),
+            comfort_temp_c=cfg.heater_comfort_temp_c,
+            solar_target_c=cfg.heater_target_temp_c,
+            surplus_w_by_hour=surplus_w,
+            price_by_hour=price_series,
+            demand_l_by_hour=self._heater.demand_l_by_hour,
+            base_load_w_by_hour=self._base_load.by_hour,
+            import_limit_w=max(0.0, cfg.contracted_power_w - cfg.icp_margin_w),
+        )
+
     async def _async_refresh_energy_pv_forecast(self) -> None:
         """Zero-config hourly PV forecast via HA energy platforms (every 15 min).
 
@@ -1775,6 +1839,48 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
                 total[hour] = total.get(hour, 0.0) + kwh
         self._energy_pv = total
         self._energy_pv_source = ", ".join(sorted(set(sources))) or None
+
+    def _heater_temp_fresh(self, now: datetime) -> bool:
+        """Water temperature reported recently enough to drive grid heating."""
+        entity_id = {**self.entry.data, **self.entry.options}.get(CONF_HEATER_TEMP_ENTITY)
+        st = self.hass.states.get(entity_id or "")
+        if st is None or _finite_float(st.state) is None:
+            return False
+        ts = getattr(st, "last_reported", None) or getattr(st, "last_updated", None)
+        return isinstance(ts, datetime) and now - ts <= _HEATER_TEMP_MAX_AGE
+
+    def _with_heater_directive(self, snapshot: EnergySnapshot) -> EnergySnapshot:
+        """Attach the comfort planner's 'grid heating allowed now' to the snapshot.
+
+        Fail-safe: no directive (so no grid heating) without a fresh plan AND a fresh
+        water temperature — a frozen sensor must never keep the heater on.
+        """
+        plan = self.heater_plan
+        if (
+            plan is None
+            or not self.config.heater_comfort_enabled
+            or snapshot.now - plan.generated_at > timedelta(minutes=20)
+            or not self._heater_temp_fresh(snapshot.now)
+        ):
+            return snapshot
+        local_now = snapshot.now.astimezone(dt_util.get_default_time_zone())
+        if not plan.grid_heat_now(local_now):
+            return snapshot
+        target = min(
+            self.config.heater_comfort_temp_c + COMFORT_MARGIN_C,
+            self._heater.model.max_c - 0.3,
+        )
+        return replace(snapshot, heater_comfort_heat_now=True, heater_comfort_target_c=target)
+
+    def get_heater_plan_payload(self) -> dict[str, Any]:
+        """JSON payload for the hot-water comfort plan card and sensor."""
+        return {
+            "enabled": self.config.heater_comfort_enabled,
+            "comfort_times": self.config.heater_comfort_times,
+            "comfort_temp_c": self.config.heater_comfort_temp_c,
+            "plan": self.heater_plan.as_dict() if self.heater_plan else None,
+            "learner": self._heater.as_dict(),
+        }
 
     def get_hourly_plan_payload(self) -> dict[str, Any]:
         """JSON payload: current read-only plan plus shadow accuracy."""
@@ -1923,6 +2029,9 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
                 "ev_max_amps": self.config.ev_max_amps,
                 "heater_enabled": self.config.heater_enabled,
                 "heater_target_temp_c": self.config.heater_target_temp_c,
+                "heater_comfort_enabled": self.config.heater_comfort_enabled,
+                "heater_comfort_times": self.config.heater_comfort_times,
+                "heater_comfort_temp_c": self.config.heater_comfort_temp_c,
                 "pool_enabled": self.config.pool_enabled,
                 "pool_daily_max_minutes": self.config.pool_daily_max_minutes,
                 "pool_season_enabled": self.config.pool_season_enabled,
@@ -1943,6 +2052,7 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
             },
             "blackbox": self.get_filtered_blackbox()[:50],
             "hourly_plan": self.get_hourly_plan_payload(),
+            "heater_plan": self.get_heater_plan_payload(),
         }
 
     async def async_shutdown(self) -> None:

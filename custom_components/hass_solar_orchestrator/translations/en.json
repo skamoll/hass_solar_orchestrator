@@ -127,6 +127,8 @@
       "ev_grid_assist_energy_today": { "name": "EV grid assist energy today" },
       "ev_hourly_plan": { "name": "EV hourly plan (shadow)" },
       "ev_plan_grid_energy": { "name": "EV plan grid energy" },
+      "heater_comfort_plan": { "name": "Hot water comfort plan" },
+      "heater_next_comfort_temp": { "name": "Hot water at next comfort time" },
       "ev_solar_fraction_today": { "name": "EV solar charge fraction today" },
       "pool_minutes_today": { "name": "Pool runtime today" },
       "telemetry_source": { "name": "Telemetry source" },

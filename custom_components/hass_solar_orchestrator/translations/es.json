@@ -127,6 +127,8 @@
       "ev_grid_assist_energy_today": { "name": "Energía de red VE hoy" },
       "ev_hourly_plan": { "name": "Plan horario VE (sombra)" },
       "ev_plan_grid_energy": { "name": "Energía de red prevista VE" },
+      "heater_comfort_plan": { "name": "Plan de agua caliente" },
+      "heater_next_comfort_temp": { "name": "Agua caliente en la próxima ducha" },
       "ev_solar_fraction_today": { "name": "Fracción solar carga VE hoy" },
       "pool_minutes_today": { "name": "Tiempo depuradora hoy" },
       "telemetry_source": { "name": "Fuente de telemetría" },

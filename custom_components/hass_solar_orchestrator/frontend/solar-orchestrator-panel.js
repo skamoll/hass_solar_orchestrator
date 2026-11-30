@@ -728,6 +728,32 @@ class SolarOrchestratorPanel extends HTMLElement {
             <div class="hp-warn" id="hp-warn"></div>
           </div>
 
+          <div class="card c12" id="hw-card">
+            <div class="hp-head">
+              <h3 style="margin:0">🚿 Plan del termo · agua caliente garantizada</h3>
+              <div class="row">
+                <span class="pill" id="hw-mode">—</span>
+                <span class="pill" id="hw-status">—</span>
+              </div>
+            </div>
+            <div class="hp-summary" id="hw-summary">—</div>
+            <div id="hw-body">
+              <div class="hp-lbls" id="hw-temps" title="Temperatura prevista del agua al final de cada hora (°C)"></div>
+              <div class="hp-chart" id="hw-chart" role="img" aria-label="Plan horario del termo" style="height:90px"></div>
+              <div class="hp-price" id="hw-price" title="Precio de la red por hora (verde = barato, rojo = caro)"></div>
+              <div class="hp-lbls" id="hw-lbls"></div>
+              <div class="hp-legend">
+                <span><i style="background:#22c55e"></i>Termo con sol</span>
+                <span><i style="background:#3b82f6"></i>Termo con red</span>
+                <span><i style="background:rgba(34,211,238,0.12);border-top:2px solid rgba(34,211,238,0.85)"></i>Agua consumida prevista</span>
+                <span>🚿 Hora de ducha</span>
+              </div>
+              <div class="hp-kpis" id="hw-kpis"></div>
+            </div>
+            <div class="muted" id="hw-model" style="margin-top:8px;font-size:12px"></div>
+            <div class="hp-warn" id="hw-warn"></div>
+          </div>
+
           <div class="card c7">
             <h3>🌤️ Previsión 3–5 días & SEM (V3-M05)</h3>
             <div class="fc-strip" id="fc-strip" style="margin-top:10px"></div>
@@ -907,6 +933,25 @@ class SolarOrchestratorPanel extends HTMLElement {
                 <div class="inp-unit"><input id="inp-pool-max" data-cfg="pool_daily_max_minutes" type="number" min="30" max="720"><span class="muted">min/día</span></div>
               </div>
             </div>
+          </div>
+
+          <div class="card c6">
+            <h3>🚿 Agua caliente garantizada <span class="help-tip" title="El orquestador decide cuándo encender el termo: primero con sol y, si no basta, con la red en las horas más baratas, para que el agua esté caliente a las horas indicadas.">?</span></h3>
+            <div class="limits-grid">
+              <div class="limit-box">
+                <label for="chk-comfort">Activar garantía</label>
+                <div class="inp-unit"><input id="chk-comfort" data-cfg="heater_comfort_enabled" type="checkbox"></div>
+              </div>
+              <div class="limit-box">
+                <label for="inp-comfort-times">Horas de ducha</label>
+                <div class="inp-unit"><input id="inp-comfort-times" data-cfg="heater_comfort_times" type="text" placeholder="07:00,20:00" style="width:120px"></div>
+              </div>
+              <div class="limit-box">
+                <label for="inp-comfort-temp">Temperatura mínima</label>
+                <div class="inp-unit"><input id="inp-comfort-temp" data-cfg="heater_comfort_temp_c" type="number" min="30" max="65"><span class="muted">°C</span></div>
+              </div>
+            </div>
+            <div class="muted" style="font-size:12px;margin-top:8px">«Temp. objetivo termo» es el máximo hasta el que se llena con sol (batería térmica). Las automatizaciones de HA que encienden el termo deben desactivarse para no competir.</div>
           </div>
 
           <div class="card c12">
@@ -1243,6 +1288,96 @@ class SolarOrchestratorPanel extends HTMLElement {
     q("hp-warn").innerHTML = warns.map((w) => `⚠️ ${this._esc(w)}`).join("<br>");
   }
 
+  _renderHeaterPlan(hw, loadModes) {
+    const q = (id) => this.shadowRoot.getElementById(id);
+    if (!q("hw-card")) return;
+    const plan = hw && hw.plan;
+    const fmt = (v, dec = 1) => (v === null || v === undefined || Number.isNaN(Number(v)) ? "—" : Number(v).toFixed(dec));
+    const STATUS = {
+      disabled: ["Desactivada", ""],
+      no_data: ["Sin temperatura", "warning"],
+      ok: ["Garantizada con sol", "optimal"],
+      grid_planned: ["Garantizada (red barata)", "warning"],
+      at_risk: ["No se garantiza", "critical"],
+    };
+    const [label, cls] = STATUS[plan?.status] || ["Sin plan", ""];
+    const st = q("hw-status");
+    st.textContent = label;
+    st.className = `pill ${cls}`;
+    const active = (loadModes.heater || "observing") === "active";
+    const mode = q("hw-mode");
+    mode.textContent = !hw?.enabled ? "⏸ Desactivada" : active ? "⚡ Controla el termo" : "🛡️ Sombra";
+    mode.className = `pill ${hw?.enabled && active ? "optimal" : "shadow"}`;
+    q("hw-summary").textContent = plan?.summary || (hw?.enabled ? "El plan aparecerá en unos minutos." : "Activa la garantía en Configuración → Agua caliente garantizada.");
+
+    const slots = plan?.slots || [];
+    q("hw-body").hidden = slots.length === 0;
+    if (slots.length) {
+      const hourOf = (iso) => String(iso || "").slice(11, 13);
+      const windowsByHour = {};
+      (plan.windows || []).forEach((w) => {
+        windowsByHour[String(w.at).slice(0, 13)] = w;
+      });
+      const maxDemand = Math.max(10, ...slots.map((sl) => Number(sl.demand_l) || 0));
+      q("hw-chart").innerHTML = slots
+        .map((sl) => {
+          const frac = Math.max(Number(sl.fraction) || 1, 0.05);
+          const solarPct = Math.min(100, ((sl.solar_kwh || 0) / frac / ((plan.model?.power_w || 1070) / 1000)) * 100);
+          const gridPct = Math.min(100, ((sl.grid_kwh || 0) / frac / ((plan.model?.power_w || 1070) / 1000)) * 100);
+          const demPct = Math.min(100, ((Number(sl.demand_l) || 0) / maxDemand) * 100);
+          const w = windowsByHour[String(sl.start).slice(0, 13)];
+          const tip = [
+            `${hourOf(sl.start)}:00`,
+            `Agua al final de la hora: ${fmt(sl.temp_end_c)} °C`,
+            `Calentar con sol: ${fmt(sl.solar_kwh, 2)} kWh · con red: ${fmt(sl.grid_kwh, 2)} kWh`,
+            `Consumo previsto: ${fmt(sl.demand_l, 0)} L`,
+            `Precio: ${sl.price_eur_kwh === null || sl.price_eur_kwh === undefined ? "—" : fmt(sl.price_eur_kwh, 3) + " €/kWh"}`,
+            w ? `🚿 ${String(w.at).slice(11, 16)}: ${fmt(w.predicted_c)} °C (mín. ${fmt(w.target_c)} °C)` : "",
+          ].filter(Boolean).join("\n");
+          const dem = demPct > 1 ? `<div class="hp-pv" style="height:${demPct}%;border:none;border-top:2px solid rgba(34,211,238,0.85);background:rgba(34,211,238,0.12)"></div>` : "";
+          const heat = solarPct + gridPct > 1
+            ? `<div class="hp-ev" style="height:${Math.min(100, solarPct + gridPct)}%"><div class="hp-ev-solar" style="flex:${solarPct}"></div><div class="hp-ev-grid" style="flex:${gridPct}"></div></div>`
+            : "";
+          const flag = w ? `<span class="hp-deadline" title="Hora de ducha">${w.met ? "🚿" : "⚠️"}</span>` : "";
+          return `<div class="hp-col" title="${this._esc(tip)}">${dem}${heat}${flag}</div>`;
+        })
+        .join("");
+      const prices = slots.map((sl) => sl.price_eur_kwh).filter((v) => v !== null && v !== undefined);
+      const pMin = prices.length ? Math.min(...prices) : 0;
+      const pMax = prices.length ? Math.max(...prices) : 0;
+      q("hw-price").innerHTML = slots
+        .map((sl) => {
+          const v = sl.price_eur_kwh;
+          if (v === null || v === undefined) return '<div style="background:rgba(148,163,184,0.25)"></div>';
+          const t = pMax > pMin ? (v - pMin) / (pMax - pMin) : 0;
+          return `<div style="background:hsl(${Math.round(130 - 130 * t)},70%,48%)"></div>`;
+        })
+        .join("");
+      const tempColor = (t) => (t >= 40 ? "#f97316" : t >= 35 ? "#fbbf24" : "#60a5fa");
+      q("hw-temps").innerHTML = slots
+        .map((sl, i) => `<div style="color:${tempColor(Number(sl.temp_end_c))}">${i % 2 === 0 || slots.length <= 12 ? Math.round(Number(sl.temp_end_c)) + "°" : ""}</div>`)
+        .join("");
+      q("hw-lbls").innerHTML = slots
+        .map((sl, i) => `<div>${i % 2 === 0 || slots.length <= 12 ? this._esc(hourOf(sl.start)) : ""}</div>`)
+        .join("");
+      const nextW = (plan.windows || [])[0];
+      q("hw-kpis").innerHTML = [
+        ["Agua ahora", `${fmt(plan.temp_now_c)} °C`],
+        ["Próxima ducha", nextW ? `${String(nextW.at).slice(11, 16)} · ${fmt(nextW.predicted_c)} °C` : "—"],
+        ["Con sol (24 h)", `${fmt(plan.solar_kwh)} kWh`],
+        ["Con red (24 h)", `${fmt(plan.grid_kwh)} kWh`],
+        ["Coste red estimado", `${fmt(plan.est_grid_cost_eur, 2)} €`],
+      ]
+        .map(([k, v]) => `<div class="muted">${this._esc(k)}<strong>${this._esc(v)}</strong></div>`)
+        .join("");
+    }
+    const m = plan?.model || hw?.learner?.model;
+    q("hw-model").textContent = m
+      ? `Modelo aprendido del termo: ${fmt(m.power_w, 0)} W · ${fmt(m.cap_kwh_per_c, 3)} kWh/°C (${fmt(((m.power_w / 1000) / m.cap_kwh_per_c), 1)} °C/h) · pérdidas ${fmt(m.ua_w_per_k, 2)} W/K · corte termostato ${fmt(m.max_c)} °C · ambiente ${fmt(m.ambient_c)} °C`
+      : "";
+    q("hw-warn").innerHTML = (plan?.warnings || []).map((w) => `⚠️ ${this._esc(w)}`).join("<br>");
+  }
+
   _renderScan() {
     const el = this.shadowRoot.getElementById("scan-results");
     if (!el) return;
@@ -1567,6 +1702,7 @@ class SolarOrchestratorPanel extends HTMLElement {
     setTxt("bb-count", (d.blackbox || []).length);
 
     this._renderHourlyPlan(d.hourly_plan);
+    this._renderHeaterPlan(d.heater_plan, d.load_modes || {});
 
     // Forecast strip & SEM bars
     const fc = s.weather_daily_forecast || [];

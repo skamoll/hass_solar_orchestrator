@@ -986,6 +986,7 @@ def evaluate(
             return
         if load_id == "heater":
             state.heater_solar_owned = False
+            state.heater_comfort_owned = False
             state.heater_last_changed_at = snapshot.now
             state.heater_shed_since = None
         else:
@@ -1581,7 +1582,12 @@ def evaluate(
             if heater_temp_ok and heater_can_turn_off_opt:
                 _aux_turn_off("heater", "heater_target_temp", cooldown=False, handoff=True)
                 reasons.append("heater_reached_target_temp")
-            elif aux_over_budget and heater_can_turn_off_opt and not handoff_active:
+            elif (
+                aux_over_budget
+                and heater_can_turn_off_opt
+                and not handoff_active
+                and not state.heater_comfort_owned
+            ):
                 # Surplus vanished (clouds): a solar-started heater must not keep drawing
                 # ~1 kW from grid or house battery until it reaches temperature.
                 if lower_aux_still_on:
@@ -1596,6 +1602,107 @@ def evaluate(
                     reasons.append("heater_shed_grid_or_bat")
             elif not aux_over_budget:
                 state.heater_shed_since = None
+
+        # Hot-water comfort guarantee (planner directive; grid allowed while it holds)
+        comfort_target_c = snapshot.heater_comfort_target_c
+        comfort_req = (
+            config.heater_comfort_enabled
+            and snapshot.heater_comfort_heat_now
+            and snapshot.heater_temp_c is not None
+            and comfort_target_c is not None
+            and snapshot.heater_temp_c < comfort_target_c
+        )
+        if (
+            state.heater_comfort_owned
+            and not snapshot.heater_on
+            and (
+                state.heater_last_changed_at is None
+                or (snapshot.now - state.heater_last_changed_at).total_seconds() > 120
+            )
+        ):
+            state.heater_comfort_owned = False  # switched off outside the orchestrator
+        comfort_locked = (
+            state.heater_comfort_lockout_until is not None
+            and snapshot.now < state.heater_comfort_lockout_until
+        )
+        comfort_running_s = (
+            (snapshot.now - state.heater_last_changed_at).total_seconds()
+            if state.heater_comfort_owned and state.heater_last_changed_at is not None
+            else 0.0
+        )
+        if (
+            state.heater_comfort_owned
+            and snapshot.heater_on
+            and rec_heater_on
+            and (
+                state.heater_thermostat_idle
+                or comfort_running_s >= config.heater_comfort_max_minutes * 60
+            )
+        ):
+            # No-progress guards: the appliance thermostat already cut (water is hot), or
+            # the run exceeded the physical maximum (frozen probe / failed element).
+            timed_out = not state.heater_thermostat_idle
+            _aux_turn_off(
+                "heater",
+                "heater_comfort_timeout" if timed_out else "heater_comfort_thermostat",
+                cooldown=False,
+                handoff=False,
+            )
+            if timed_out:
+                state.heater_comfort_lockout_until = snapshot.now + timedelta(
+                    minutes=config.heater_comfort_lockout_minutes
+                )
+                alerts.append(
+                    AlertItem(
+                        alert_id="heater_comfort_timeout",
+                        severity="warning",
+                        target="heater",
+                        title="Termo: calentamiento de confort detenido",
+                        detail=(
+                            f"Ha superado {config.heater_comfort_max_minutes} min sin alcanzar "
+                            "la temperatura. Revisa la sonda del agua y el termostato del termo."
+                        ),
+                    )
+                )
+            reasons.append("heater_comfort_timeout" if timed_out else "heater_comfort_thermostat")
+            state.heater_comfort_owned = False
+        elif (
+            state.heater_comfort_owned
+            and snapshot.heater_on
+            and rec_heater_on
+            and heater_controllable
+            and not comfort_req
+            and _cycle_lock_remaining("heater") == 0
+        ):
+            if not aux_over_budget and not heater_temp_ok:
+                # Solar now covers it: hand the heater over to normal surplus control.
+                state.heater_comfort_owned = False
+                reasons.append("heater_comfort_to_solar")
+            elif not _is_protected("heater"):
+                _aux_turn_off("heater", "heater_comfort_done", cooldown=False, handoff=False)
+                reasons.append("heater_comfort_done")
+        elif (
+            comfort_req
+            and not comfort_locked
+            and heater_controllable
+            and config.heater_enabled
+            and not snapshot.heater_on
+            and not rec_heater_on
+            and not icp_low
+            and (icp_headroom_w is None or icp_headroom_w >= config.heater_nominal_w)
+            and (
+                state.heater_last_changed_at is None
+                or (snapshot.now - state.heater_last_changed_at).total_seconds()
+                >= config.heater_min_off_seconds
+            )
+        ):
+            _aux_turn_on("heater", "heater_comfort_grid", config.heater_nominal_w)
+            if _is_load_active("heater"):
+                state.heater_comfort_owned = True
+            reasons.append("heater_comfort_grid")
+        elif comfort_req and snapshot.heater_on and state.heater_solar_owned:
+            # Already heating on solar: keep it running through clouds until comfort.
+            state.heater_comfort_owned = True
 
         # Pool decreases (250 W, daily quota M07)
         if not snapshot.pool_on:
@@ -1656,6 +1763,7 @@ def evaluate(
                     and snapshot.heater_on
                     and rec_heater_on
                     and state.heater_solar_owned
+                    and not state.heater_comfort_owned
                     and heater_can_turn_off_opt
                 ):
                     return _effective_heater_draw_w(snapshot, config, state)
@@ -1702,6 +1810,7 @@ def evaluate(
                     heater_controllable
                     and config.heater_enabled
                     and not snapshot.heater_on
+                    and not rec_heater_on
                     and not heater_temp_ok
                 ):
                     return None
