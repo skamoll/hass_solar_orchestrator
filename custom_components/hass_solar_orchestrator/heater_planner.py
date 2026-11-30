@@ -500,12 +500,12 @@ def build_heater_plan(
     solar = [False] * n
     grid = [False] * n
 
-    def simulate() -> list[float]:
-        """Temperature at the END of each step."""
+    def simulate(with_solar: bool = True) -> list[float]:
+        """Temperature at the END of each step (``with_solar=False``: the sun fails)."""
         temps: list[float] = []
         t = temp_c
         for i in range(n):
-            if solar[i] or grid[i]:
+            if (with_solar and solar[i]) or grid[i]:
                 t = min(model.max_c, t + p_kw * hours[i] / model.cap_kwh_per_c)
             t = model.ambient_c + (t - model.ambient_c) * decay[i]
             if demand[i] > 0:
@@ -527,49 +527,54 @@ def build_heater_plan(
         if demand[i] > 0:
             t -= demand[i] / model.veff_l * max(0.0, t - model.inlet_c)
 
-    # 2) Grid top-up per comfort window: cheapest step first, latest on ties.
-    temps = simulate()
+    # 2) Grid backup per comfort window, planned AS IF THE SUN FAILED (a forecast is not
+    #    energy): cheapest step first, latest on ties. Search first only after the last
+    #    forecast solar step before the window, so the sun gets its chance and the
+    #    engine (which heats only below target) uses the grid just if the sun fell short.
+    temps = simulate(with_solar=False)
     unusable: set[int] = set()
+
+    def _eligible(i: int) -> bool:
+        return (
+            not grid[i]
+            and i not in unusable
+            and (import_limit_w is None or base_w[i] + model.power_w <= import_limit_w)
+            and (max_grid_price_eur is None or prices[i] is None or prices[i] <= max_grid_price_eur)
+        )
+
     for _at, w_idx, comfort_c in windows:
-        for _ in range(n):
-            if temp_at(w_idx, temps) >= comfort_c + COMFORT_MARGIN_C or w_idx == 0:
-                break
-            candidates = [
-                i
-                for i in range(w_idx)
-                if not solar[i]
-                and not grid[i]
-                and i not in unusable
-                and (import_limit_w is None or base_w[i] + model.power_w <= import_limit_w)
-                and (
-                    max_grid_price_eur is None
-                    or prices[i] is None
-                    or prices[i] <= max_grid_price_eur
+        last_solar = max((i for i in range(w_idx) if solar[i]), default=-1)
+        for first in dict.fromkeys((last_solar + 1, 0)):
+            for _ in range(n):
+                if temp_at(w_idx, temps) >= comfort_c + COMFORT_MARGIN_C or w_idx == 0:
+                    break
+                candidates = [i for i in range(first, w_idx) if _eligible(i)]
+                if not candidates:
+                    break
+                best = min(
+                    candidates,
+                    key=lambda i: (
+                        prices[i] if prices[i] is not None else DEFAULT_GRID_PRICE,
+                        -i,
+                    ),
                 )
-            ]
-            if not candidates:
-                break
-            best = min(
-                candidates,
-                key=lambda i: (
-                    prices[i] if prices[i] is not None else DEFAULT_GRID_PRICE,
-                    -i,
-                ),
-            )
-            before = temp_at(w_idx, temps)
-            grid[best] = True
-            temps = simulate()
-            if temp_at(w_idx, temps) <= before + 1e-6:
-                grid[best] = False  # thermostat-capped: no gain, never pick it again
-                unusable.add(best)
-                temps = simulate()
+                before = temp_at(w_idx, temps)
+                grid[best] = True
+                temps = simulate(with_solar=False)
+                if temp_at(w_idx, temps) <= before + 1e-6:
+                    grid[best] = False  # thermostat-capped: no gain, never pick it again
+                    unusable.add(best)
+                    temps = simulate(with_solar=False)
+
+    guaranteed = temps
+    temps = simulate(with_solar=True)  # expected trajectory, shown to the user
 
     comfort_windows = tuple(
         ComfortWindow(
             at=at,
             target_c=target,
             predicted_c=temp_at(idx, temps),
-            met=temp_at(idx, temps) >= target - 0.05,
+            met=temp_at(idx, guaranteed) >= target - 0.05,
         )
         for at, idx, target in windows
     )
@@ -587,11 +592,12 @@ def build_heater_plan(
         for i in range(n)
     )
     solar_kwh = sum(p_kw * hours[i] for i in range(n) if solar[i])
-    grid_kwh = sum(p_kw * hours[i] for i in range(n) if grid[i])
+    # Upper bound: backup steps run only if the water is still below target then.
+    grid_kwh = sum(p_kw * hours[i] for i in range(n) if grid[i] and not solar[i])
     cost = sum(
         p_kw * hours[i] * (prices[i] if prices[i] is not None else DEFAULT_GRID_PRICE)
         for i in range(n)
-        if grid[i]
+        if grid[i] and not solar[i]
     )
     if any(prices[i] is None for i in range(n) if grid[i]):
         warnings_list.append(
@@ -657,7 +663,9 @@ def _summary(
     if solar_kwh > 0.05:
         parts.append(f"sol {_ranges(steps, 'solar')}")
     if grid_kwh > 0.05:
-        parts.append(f"red {_ranges(steps, 'grid')} ({grid_kwh:.1f} kWh, ~{cost:.2f} €)")
+        parts.append(
+            f"red de respaldo {_ranges(steps, 'grid')} (máx. {grid_kwh:.1f} kWh, ~{cost:.2f} €)"
+        )
     if status == STATUS_AT_RISK:
         parts.append("no se puede garantizar alguna hora de confort")
     return " · ".join(parts)
