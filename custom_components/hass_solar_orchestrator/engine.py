@@ -1157,6 +1157,28 @@ def evaluate(
             else:
                 reasons.append("ev_stale_safe_hold")
 
+    comfort_target_c = snapshot.heater_comfort_target_c
+    comfort_req = (
+        config.heater_comfort_enabled
+        and snapshot.heater_comfort_heat_now
+        and snapshot.heater_temp_c is not None
+        and comfort_target_c is not None
+        and snapshot.heater_temp_c < comfort_target_c
+    )
+    comfort_locked = (
+        state.heater_comfort_lockout_until is not None
+        and snapshot.now < state.heater_comfort_lockout_until
+    )
+    comfort_priority = (
+        comfort_req
+        and not comfort_locked
+        and config.heater_enabled
+        and not _is_blocked("heater")
+        and not state.heater_quarantined
+        and not heater_ext_paused
+        and _mirrors("heater")
+    )
+
     ev_grid_assist_w = 0.0
     ev_grid_assist_status = "disabled" if not config.ev_grid_assist_enabled else "standby"
 
@@ -1197,7 +1219,7 @@ def evaluate(
             # them (respecting cycle locks / shower veto) instead of running blind for hours.
             _shed_solar_aux("safe_hold_unverified_surplus")
             reasons.append("safe_hold_shed_aux")
-    elif effective_mode == OperatingMode.FORCE_EV:
+    elif effective_mode == OperatingMode.FORCE_EV and not comfort_priority:
         reasons.append("mode_force_ev")
         _release_disallowed_solar_aux()
         ev_full = snapshot.ev_soc is not None and snapshot.ev_soc >= config.ev_target_soc
@@ -1365,7 +1387,12 @@ def evaluate(
             reasons.append("icp_overload_shed_aux")
 
         ev_increase_kind: str | None = None
-        if effective_mode in (OperatingMode.AUTO_SOLAR, OperatingMode.OBSERVING):
+        if comfort_priority:
+            # Release the EV's grid floor and wait for measured headroom before starting.
+            if not ev_ext_paused and not state.ev_quarantined and not _is_blocked("ev"):
+                _ensure_trydan_safe("heater_comfort_priority")
+            reasons.append("heater_comfort_priority")
+        elif effective_mode in (OperatingMode.AUTO_SOLAR, OperatingMode.OBSERVING):
             _ensure_trydan_safe("auto_solar_single_loop_mode_3")
             reasons.append("trydan_local_fv_exclusivo")
         elif is_modulated_mode:
@@ -1587,6 +1614,7 @@ def evaluate(
                 and heater_can_turn_off_opt
                 and not handoff_active
                 and not state.heater_comfort_owned
+                and not comfort_priority
             ):
                 # Surplus vanished (clouds): a solar-started heater must not keep drawing
                 # ~1 kW from grid or house battery until it reaches temperature.
@@ -1604,14 +1632,6 @@ def evaluate(
                 state.heater_shed_since = None
 
         # Hot-water comfort guarantee (planner directive; grid allowed while it holds)
-        comfort_target_c = snapshot.heater_comfort_target_c
-        comfort_req = (
-            config.heater_comfort_enabled
-            and snapshot.heater_comfort_heat_now
-            and snapshot.heater_temp_c is not None
-            and comfort_target_c is not None
-            and snapshot.heater_temp_c < comfort_target_c
-        )
         if (
             state.heater_comfort_owned
             and not snapshot.heater_on
@@ -1621,10 +1641,6 @@ def evaluate(
             )
         ):
             state.heater_comfort_owned = False  # switched off outside the orchestrator
-        comfort_locked = (
-            state.heater_comfort_lockout_until is not None
-            and snapshot.now < state.heater_comfort_lockout_until
-        )
         comfort_running_s = (
             (snapshot.now - state.heater_last_changed_at).total_seconds()
             if state.heater_comfort_owned and state.heater_last_changed_at is not None
@@ -1688,6 +1704,7 @@ def evaluate(
             and config.heater_enabled
             and not snapshot.heater_on
             and not rec_heater_on
+            and not tick["decreased"]
             and not icp_low
             and (icp_headroom_w is None or icp_headroom_w >= config.heater_nominal_w)
             and (
@@ -1703,6 +1720,20 @@ def evaluate(
         elif comfort_req and snapshot.heater_on and state.heater_solar_owned:
             # Already heating on solar: keep it running through clouds until comfort.
             state.heater_comfort_owned = True
+
+        if comfort_priority and not rec_heater_on:
+            reasons.append("heater_comfort_waiting")
+            alerts.append(
+                AlertItem(
+                    alert_id="heater_comfort_waiting",
+                    severity="warning",
+                    target="heater",
+                    title="Agua caliente: arranque previsto pendiente",
+                    detail=(
+                        "El termo espera margen eléctrico o que termine una protección de ciclo."
+                    ),
+                )
+            )
 
         # Pool decreases (250 W, daily quota M07)
         if not snapshot.pool_on:
@@ -1804,6 +1835,8 @@ def evaluate(
 
         def _candidate(load_id: str) -> dict[str, object] | None:
             """Eligible increase for load_id with its budget, requirement and power delta."""
+            if comfort_priority:
+                return None
             spare_w = _available_surplus_w()
             if load_id == "heater":
                 if not (

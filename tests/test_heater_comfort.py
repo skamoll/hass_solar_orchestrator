@@ -114,6 +114,43 @@ def test_icp_headroom_blocks_comfort_start() -> None:
     assert not _heater_actions(plan)
 
 
+def test_scheduled_hot_water_takes_priority_over_force_ev() -> None:
+    cfg = _cfg(mode=OperatingMode.FORCE_EV, contracted_power_w=3450, icp_margin_w=300)
+    plan, state = evaluate(
+        _snap(
+            grid_power_w=2800,
+            ev_connected=True,
+            ev_charging=True,
+            ev_power_w=2200,
+            ev_min_amps_a=10,
+            ev_mode="FV + Mínima Potencia",
+        ),
+        cfg,
+        OrchestratorState(),
+    )
+    assert any(a.target == "ev_mode" and a.value == 3 for a in plan.actions)
+    assert not _heater_actions(plan)
+    assert "heater_comfort_waiting" in plan.reasons
+
+    plan, _ = evaluate(
+        _snap(30, ev_mode="FV Exclusivo", ev_connected=True),
+        cfg,
+        state,
+    )
+    assert [a.action for a in _heater_actions(plan)] == ["turn_on"]
+    assert not any(a.target == "ev_mode" and a.value == 2 for a in plan.actions)
+
+
+def test_comfort_can_heat_while_home_battery_charges_below_reserve() -> None:
+    plan, _ = evaluate(
+        _snap(grid_power_w=0, solar_power_w=1500, battery_power_w=-1100, battery_soc=15),
+        _cfg(house_soc_floor=20),
+        OrchestratorState(),
+    )
+    assert [a.action for a in _heater_actions(plan)] == ["turn_on"]
+    assert all(not a.target.startswith("battery") for a in plan.actions)
+
+
 def test_min_off_time_is_respected() -> None:
     state = OrchestratorState(heater_last_changed_at=T0 - timedelta(seconds=30))
     plan, _ = evaluate(_snap(), _cfg(heater_min_off_seconds=300), state)
