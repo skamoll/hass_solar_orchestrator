@@ -642,6 +642,45 @@ async def test_heater_comfort_directive_reaches_engine_and_persists(make_coordin
     assert "model" in saved["heater_learner"]
 
 
+@pytest.mark.parametrize(
+    ("temp", "temp_age", "power_age", "quarantined", "idle"),
+    [
+        (45.8, 0, 0, False, True),
+        (21.5, 0, 0, True, False),
+        (45.8, 3600, 0, True, False),
+        (21.5, 0, 90, False, False),
+    ],
+)
+def test_heater_w_return_distinguishes_hot_thermostat_from_failure(
+    make_coordinator, temp, temp_age, power_age, quarantined, idle
+):
+    from dataclasses import replace
+
+    from custom_components.hass_solar_orchestrator.const import CONF_HEATER_TEMP_ENTITY
+
+    coord, report = make_coordinator()
+    coord.entry.data[CONF_HEATER_TEMP_ENTITY] = "sensor.water"
+    report("sensor.water", str(temp), "°C", age=temp_age)
+    report("switch.water", "on")
+    coord._expected_heater_on = True
+    coord.runtime_state.heater_comfort_owned = True
+    coord.runtime_state.heater_last_changed_at = NOW - timedelta(seconds=60)
+    coord.heater_plan = SimpleNamespace(
+        next_window=lambda: SimpleNamespace(at=NOW + timedelta(minutes=15), target_c=45.0),
+    )
+    for second in range(3):
+        snapshot = replace(
+            coord._build_snapshot(),
+            now=NOW + timedelta(seconds=second),
+            heater_power_w=1.0,
+            heater_power_sample_time=NOW + timedelta(seconds=second - power_age),
+        )
+        coord._check_w_return_and_external(snapshot)
+
+    assert coord.runtime_state.heater_quarantined is quarantined
+    assert coord.runtime_state.heater_thermostat_idle is idle
+
+
 async def test_invalid_comfort_times_rejected(make_coordinator):
     coord, _ = make_coordinator()
     with pytest.raises(ServiceValidationError):

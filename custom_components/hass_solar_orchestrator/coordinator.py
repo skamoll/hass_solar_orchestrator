@@ -945,16 +945,32 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
                 and snapshot.heater_power_w is not None
                 and snapshot.heater_power_w < 20.0
                 and self.runtime_state.heater_last_changed_at is not None
+                and snapshot.heater_power_sample_time >= self.runtime_state.heater_last_changed_at
                 and (now - self.runtime_state.heater_last_changed_at).total_seconds() >= 30.0
             ):
-                self.runtime_state.heater_discrepancy_count += 1
-                if self.runtime_state.heater_discrepancy_count >= 3:
-                    self.runtime_state.heater_quarantined = True
-                    self._record_blackbox(
-                        "quarantine",
-                        "Termo en cuarentena: ON sin consumo real en W",
-                        target="heater",
-                    )
+                window = self.heater_plan.next_window() if self.heater_plan else None
+                if (
+                    self.runtime_state.heater_comfort_owned
+                    and window is not None
+                    and now < window.at
+                    and snapshot.heater_temp_c is not None
+                    and snapshot.heater_temp_c >= window.target_c
+                    and self._heater_temp_fresh(now)
+                ):
+                    # The target is already met. A mechanical thermostat can refuse
+                    # to draw immediately, even though the relay is working.
+                    self.runtime_state.heater_thermostat_idle = True
+                    self.runtime_state.heater_discrepancy_count = 0
+                else:
+                    self.runtime_state.heater_discrepancy_count += 1
+                    if self.runtime_state.heater_discrepancy_count >= 3:
+                        self.runtime_state.heater_quarantined = True
+                        self._hourly_plan_at = None
+                        self._record_blackbox(
+                            "quarantine",
+                            "Termo en cuarentena: ON sin consumo real en W",
+                            target="heater",
+                        )
             else:
                 self.runtime_state.heater_discrepancy_count = 0
 
@@ -1555,6 +1571,7 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
         if load_id == "heater":
             self.runtime_state.heater_quarantined = False
             self.runtime_state.heater_discrepancy_count = 0
+            self._hourly_plan_at = None
         elif load_id == "pool":
             self.runtime_state.pool_quarantined = False
             self.runtime_state.pool_discrepancy_count = 0
@@ -1882,6 +1899,7 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
         for hour, kwh in pv_series.items():
             base = self._base_load.by_hour.get(hour.astimezone(tz).hour, 400.0)
             surplus_w[hour] = max(0.0, kwh * 1000.0 - base - ev_solar.get(hour, 0.0) * 1000.0)
+        heater_blocked = self.runtime_state.heater_quarantined
         self.heater_plan = build_heater_plan(
             local_now,
             enabled=cfg.heater_comfort_enabled and cfg.heater_enabled,
@@ -1890,12 +1908,22 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
             comfort_times=self._comfort_specs(),
             comfort_temp_c=cfg.heater_comfort_temp_c,
             solar_target_c=cfg.heater_target_temp_c,
-            surplus_w_by_hour=surplus_w,
+            surplus_w_by_hour={} if heater_blocked else surplus_w,
             price_by_hour=price_series,
             demand_l_by_hour=self._heater.demand_l_by_hour,
             base_load_w_by_hour=self._base_load.by_hour,
-            import_limit_w=max(0.0, cfg.contracted_power_w - cfg.icp_margin_w),
+            import_limit_w=(
+                0.0 if heater_blocked else max(0.0, cfg.contracted_power_w - cfg.icp_margin_w)
+            ),
         )
+        if heater_blocked:
+            self.heater_plan = replace(
+                self.heater_plan,
+                warnings=(
+                    *self.heater_plan.warnings,
+                    "Termo en cuarentena: el orquestador no puede iniciar el calentamiento.",
+                ),
+            )
 
     async def _async_refresh_energy_pv_forecast(self) -> None:
         """Zero-config hourly PV forecast via HA energy platforms (every 15 min).
