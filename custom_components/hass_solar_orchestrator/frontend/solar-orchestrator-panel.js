@@ -939,7 +939,7 @@ class SolarOrchestratorPanel extends HTMLElement {
             <h3>⏲️ Límites operativos <span class="help-tip" title="Umbrales principales de batería, cargador VE, termo y depuradora.">?</span></h3>
             <div class="limits-grid">
               <div class="limit-box">
-                <label for="inp-soc-floor">🔋 Suelo batería casa</label>
+                <label for="inp-soc-floor">🔋 Suelo batería casa <span class="help-tip" title="Por debajo de este SOC la carga de la batería no se desvía a otras cargas. No protege la descarga: esa reserva se fija en el inversor. Se compara con la entidad de SOC configurada y en su misma escala.">?</span></label>
                 <div class="inp-unit"><input id="inp-soc-floor" data-cfg="house_soc_floor" type="number" min="10" max="90"><span class="muted">%</span></div>
               </div>
               <div class="limit-box">

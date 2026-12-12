@@ -115,6 +115,7 @@ from .const import (
     DEFAULT_SETTLING_LOCK_SECONDS,
     DEFAULT_STALE_TIMEOUT_SECONDS,
     DOMAIN,
+    HEATER_CUTOFF_IDLE_MARGIN_C,
     MAX_BLACKBOX_ENTRIES,
     OperatingMode,
     ProfileName,
@@ -326,6 +327,8 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
         self._checkpoint_pending = False
         self._urgent_save = False
         self._degraded_since: datetime | None = None
+        # The contracted power is site-specific; the default is only a placeholder.
+        self._contracted_power_confirmed = False
         self.config = self._build_config()
         self._mode_before_boost: OperatingMode | None = None
         self.runtime_state = OrchestratorState(started_at=dt_util.utcnow())
@@ -493,6 +496,7 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
         raw = await self._store.async_load()
         if not isinstance(raw, dict) or not raw:
             self.runtime_state.started_at = dt_util.utcnow()
+            self._sync_contracted_power_issue()
             return
         if "mode" in raw:
             with contextlib.suppress(ValueError):
@@ -635,7 +639,28 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
         for item in reversed(history[:MAX_BLACKBOX_ENTRIES] if isinstance(history, list) else []):
             if isinstance(item, dict):
                 self.blackbox.appendleft(item)
+        self._contracted_power_confirmed = (
+            raw.get("contracted_power_confirmed") is True
+            or abs(self.config.contracted_power_w - DEFAULT_CONTRACTED_POWER_W) > 0.5
+        )
+        self._sync_contracted_power_issue()
         self._record_blackbox("startup", "Integración iniciada en periodo BOOT_GRACE")
+
+    def _sync_contracted_power_issue(self) -> None:
+        """Ask for the real contracted power while the placeholder default is in use."""
+        issue_id = f"contracted_power_unconfirmed_{self.entry.entry_id}"
+        if self._contracted_power_confirmed:
+            ir.async_delete_issue(self.hass, DOMAIN, issue_id)
+            return
+        ir.async_create_issue(
+            self.hass,
+            DOMAIN,
+            issue_id,
+            is_fixable=False,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key="contracted_power_unconfirmed",
+            translation_placeholders={"default_w": f"{DEFAULT_CONTRACTED_POWER_W:.0f}"},
+        )
 
     async def async_save_state(self) -> None:
         """Persist runtime counters, settings, and rotating local Blackbox."""
@@ -660,6 +685,7 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
             "pool_season_end": self.config.pool_season_end,
             "battery_slack_w": self.config.battery_slack_w,
             "contracted_power_w": self.config.contracted_power_w,
+            "contracted_power_confirmed": self._contracted_power_confirmed,
             "icp_margin_w": self.config.icp_margin_w,
             "priority_order": list(self.config.priority_order),
             "protected_loads": list(self.config.protected_loads),
@@ -897,6 +923,10 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
             ev_mode=self._read_str(data.get(CONF_EV_MODE_ENTITY)),
             ev_soc=self._read_float(data.get(CONF_EV_SOC_ENTITY)),
             heater_on=self._read_bool(data.get(CONF_HEATER_SWITCH_ENTITY)),
+            heater_switch_available=(
+                not data.get(CONF_HEATER_SWITCH_ENTITY)
+                or self._read_str(data.get(CONF_HEATER_SWITCH_ENTITY)) in ("on", "off")
+            ),
             heater_temp_c=self._read_float(data.get(CONF_HEATER_TEMP_ENTITY)),
             heater_power_w=heater_pwr,
             heater_power_sample_time=heater_pwr_ts,
@@ -949,14 +979,20 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
                 and (now - self.runtime_state.heater_last_changed_at).total_seconds() >= 30.0
             ):
                 window = self.heater_plan.next_window() if self.heater_plan else None
-                if (
-                    self.runtime_state.heater_comfort_owned
+                temp_fresh = snapshot.heater_temp_c is not None and self._heater_temp_fresh(now)
+                at_cutoff = (
+                    temp_fresh
+                    and snapshot.heater_temp_c
+                    >= self._heater.model.max_c - HEATER_CUTOFF_IDLE_MARGIN_C
+                )
+                comfort_met = (
+                    temp_fresh
+                    and self.runtime_state.heater_comfort_owned
                     and window is not None
                     and now < window.at
-                    and snapshot.heater_temp_c is not None
                     and snapshot.heater_temp_c >= window.target_c
-                    and self._heater_temp_fresh(now)
-                ):
+                )
+                if at_cutoff or comfort_met:
                     # The target is already met. A mechanical thermostat can refuse
                     # to draw immediately, even though the relay is working.
                     self.runtime_state.heater_thermostat_idle = True
@@ -1546,6 +1582,9 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
     async def async_save_settings(self, data: dict[str, Any]) -> None:
         """Save tariff, contracted power, ICP margin, and advanced settings (M13/M14)."""
         self._apply_settings(data)
+        if "contracted_power_w" in data:
+            self._contracted_power_confirmed = True
+            self._sync_contracted_power_issue()
         self._hourly_plan_at = None  # replan now with the new settings
         self._schedule_at = None
         self._record_blackbox("config", "Ajustes actualizados desde panel")

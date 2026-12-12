@@ -322,6 +322,11 @@ def _update_heater_thermostat_idle(
     state: OrchestratorState,
 ) -> None:
     """Detect mechanical thermostat cut (<100 W fresh after >800 W) without false 0W."""
+    if not snapshot.heater_switch_available:
+        # A plug reconnecting reports unavailable for a moment: that is not an "off",
+        # so keep what was learned about the current heating cycle.
+        state.heater_low_power_since = None
+        return
     if not snapshot.heater_on:
         state.heater_seen_active_draw = False
         state.heater_low_power_since = None

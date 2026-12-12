@@ -11,7 +11,7 @@ A deterministic, native Home Assistant custom integration (`hass_solar_orchestra
 ## Architecture & Core Invariants
 
 - **Single Control Authority:** Never duplicates Modbus TCP sockets. Reads your existing Home Assistant entities (`sungrow_modbus_*`, `pv_<ps_id>_*`, Trydan, BYD) and resolves priorities in one place:
-  1. **House & Home Battery** (respects configurable `house_soc_floor`)
+  1. **House & Home Battery** — battery charging power is only counted as reclaimable surplus while the battery SoC is at or above `house_soc_floor`. The orchestrator never writes to the inverter or BMS: discharge reserves are set in the inverter itself. The floor is compared with the SoC entity you configure, so if that entity uses a relative scale (some Sungrow Modbus sensors report 0 % at the inverter's reserve), the floor is relative to it too.
   2. **EV Charger** (`Auto Solar` lets Trydan run autonomous `FV Exclusivo` while HA manages auxiliaries; `Auto EV Modulated` enables HA `Mode 2` current control with `T_settle >= 10 s` and `T_min_run/stop >= 180 s` anti-chattering)
   3. **Water Heater** (respects manual overrides via `heater_solar_owned` and uses measured power when available)
   4. **Pool Pump** (daily quota + 60-minute cooldown after forced yield, persisted across HA restarts)

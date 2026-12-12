@@ -115,6 +115,10 @@
     "degraded_telemetry": {
       "title": "Local inverter telemetry unavailable",
       "description": "Solar Excess Orchestrator entered DEGRADED mode because local Modbus telemetry has been stale or unavailable for over 2 minutes. Step-ups and auxiliary starts are blocked and the EV charger was placed in safe Mode 3."
+    },
+    "contracted_power_unconfirmed": {
+      "title": "Set your contracted power",
+      "description": "Solar Excess Orchestrator is using the placeholder contracted power of {default_w} W. It uses this value to cap grid import and to protect the main breaker (ICP), so a wrong value can let loads overload your supply or waste capacity. Enter your real contracted power in the orchestrator panel settings."
     }
   },
   "entity": {

@@ -110,6 +110,9 @@ HEATER_IDLE_THRESHOLD_W = 100.0
 HEATER_IDLE_ACTIVE_MIN_W = 800.0
 HEATER_IDLE_EXIT_W = 300.0
 HEATER_IDLE_HOLD_SECONDS = 300
+# A heater ON at ~0 W with water this close to the learned thermostat cut-off is idle,
+# not broken: the mechanical thermostat has simply reached its set point.
+HEATER_CUTOFF_IDLE_MARGIN_C = 1.5
 
 SHOWER_FLOW_THRESHOLD_L_MIN = 2.5
 SHOWER_FLOW_HOLD_SECONDS = 45

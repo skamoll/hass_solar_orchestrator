@@ -127,6 +127,8 @@ class EnergySnapshot:
     ev_soc: float | None = None
 
     heater_on: bool = False
+    # False when the switch reports unavailable/unknown: "off" is then not a real off.
+    heater_switch_available: bool = True
     heater_temp_c: float | None = None
     heater_power_w: float | None = None
     heater_power_sample_time: datetime | None = None

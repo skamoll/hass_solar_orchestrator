@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.8] - 2026-12-13
+
+### Fixed
+- Water heater no longer goes into quarantine when its mechanical thermostat has already cut off: ON at ~0 W with fresh water temperature within 1.5 °C of the learned cut-off is treated as thermostat idle at any time, not only before a comfort window.
+- A heater switch that is briefly `unavailable` (plug reconnecting) no longer counts as an off/on, so it no longer erases the memory of the heating cycle that just ran.
+
+### Added
+- Repair issue asking for the real contracted power while the placeholder default (5750 W) is still in use; it clears as soon as the value is saved from the panel.
+
+### Changed
+- README and panel help: `house_soc_floor` only gates reclaiming battery-charging power as surplus. It never protects discharge (that reserve is set in the inverter) and uses the scale of the configured SoC entity.
+
 ## [0.6.2] - 2026-11-30
 
 ### Added

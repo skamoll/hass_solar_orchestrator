@@ -115,6 +115,10 @@
     "degraded_telemetry": {
       "title": "Telemetría local del inversor no disponible",
       "description": "El orquestador ha pasado a modo DEGRADED porque la telemetría Modbus local lleva más de 2 minutos sin actualizarse. Se bloquean subidas y arranques auxiliares y el cargador se ha dejado en Modo 3 seguro."
+    },
+    "contracted_power_unconfirmed": {
+      "title": "Indica tu potencia contratada",
+      "description": "El orquestador usa la potencia contratada provisional de {default_w} W. Con ella limita la importación de red y protege el ICP, así que un valor erróneo puede dejar que las cargas sobrepasen el suministro o desaprovechar potencia. Indica tu potencia contratada real en los ajustes del panel del orquestador."
     }
   },
   "entity": {

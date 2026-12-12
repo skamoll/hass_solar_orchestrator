@@ -820,3 +820,80 @@ async def test_comfort_schedule_helper_drives_the_plan(make_coordinator):
     )
     with pytest.raises(ServiceValidationError):
         await coord.async_save_settings({"heater_comfort_schedule": "switch.not_a_schedule"})
+
+
+@pytest.mark.parametrize(("temp", "quarantined"), [(47.8, False), (40.0, True)])
+def test_hot_heater_at_thermostat_cutoff_is_idle_outside_comfort_windows(
+    make_coordinator, temp, quarantined
+):
+    """Regression 2026-12-02: water at the learned cut-off, ON at ~0 W, no comfort window."""
+    from dataclasses import replace
+
+    from custom_components.hass_solar_orchestrator.const import CONF_HEATER_TEMP_ENTITY
+
+    coord, report = make_coordinator()
+    coord.entry.data[CONF_HEATER_TEMP_ENTITY] = "sensor.water"
+    coord._heater.model.max_c = 47.91
+    report("sensor.water", str(temp), "°C")
+    report("switch.water", "on")
+    coord._expected_heater_on = True
+    coord.runtime_state.heater_comfort_owned = False
+    coord.runtime_state.heater_last_changed_at = NOW - timedelta(hours=1)
+    coord.heater_plan = None
+    for second in range(3):
+        snapshot = replace(
+            coord._build_snapshot(),
+            now=NOW + timedelta(seconds=second),
+            heater_power_w=1.0,
+            heater_power_sample_time=NOW + timedelta(seconds=second),
+        )
+        coord._check_w_return_and_external(snapshot)
+
+    assert coord.runtime_state.heater_quarantined is quarantined
+    assert coord.runtime_state.heater_thermostat_idle is not quarantined
+
+
+def test_unavailable_heater_switch_keeps_the_heating_cycle_memory(make_coordinator):
+    """A plug reconnecting (unavailable) must not look like an off/on of the heater."""
+    from dataclasses import replace
+
+    from custom_components.hass_solar_orchestrator.engine import (
+        _update_heater_thermostat_idle,
+    )
+
+    coord, report = make_coordinator()
+    coord.runtime_state.heater_seen_active_draw = True
+    report("switch.water", "unavailable")
+    snapshot = replace(coord._build_snapshot(), heater_power_w=None)
+    assert snapshot.heater_switch_available is False
+
+    _update_heater_thermostat_idle(snapshot, coord.runtime_state)
+
+    assert coord.runtime_state.heater_seen_active_draw is True
+    report("switch.water", "off")
+    assert coord._build_snapshot().heater_switch_available is True
+
+
+async def test_placeholder_contracted_power_raises_repair_until_set(make_coordinator, monkeypatch):
+    ir = MagicMock()
+    monkeypatch.setattr(integration, "ir", ir)
+    coord, _ = make_coordinator()
+
+    coord._store.async_load.return_value = None
+    await coord.async_load_state()
+    ir.async_create_issue.assert_called_once()
+    assert ir.async_create_issue.call_args.kwargs["translation_key"] == (
+        "contracted_power_unconfirmed"
+    )
+
+    await coord.async_save_settings({"contracted_power_w": 4000})
+    ir.async_delete_issue.assert_called_once()
+    saved = coord._store.async_save.await_args.args[0]
+    assert saved["contracted_power_confirmed"] is True
+
+    ir.reset_mock()
+    coord2, _ = make_coordinator()
+    coord2._store.async_load.return_value = {"contracted_power_w": 4000}
+    await coord2.async_load_state()
+    ir.async_create_issue.assert_not_called()
+    ir.async_delete_issue.assert_called_once()
