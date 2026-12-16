@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import logging
 import math
 import re
@@ -287,29 +286,52 @@ _ENERGY_FORECAST_DOMAINS = frozenset(
 
 
 _CONDITION_KEYS = frozenset({"condition", "conditions", "if", "while", "until"})
+_OBSERVATION_DOMAINS = frozenset({"notify", "persistent_notification", "logbook", "system_log"})
+_TARGET_ID_RE = re.compile(r"(?<![a-z0-9_.])[a-z0-9_]+\.[a-z0-9_]+(?![a-z0-9_.])")
+
+
+def _extract_target_tokens(value: Any) -> list[str]:
+    """Extract normalized domain.name tokens from a target/entity value or template."""
+    if isinstance(value, str):
+        return _TARGET_ID_RE.findall(value.lower())
+    if isinstance(value, (list, tuple, set)):
+        tokens: list[str] = []
+        for item in value:
+            tokens.extend(_extract_target_tokens(item))
+        return tokens
+    if isinstance(value, dict):
+        return _extract_target_tokens(value.get("entity_id"))
+    return []
 
 
 def _service_call_targets(node: Any) -> list[str]:
-    """Serialized target/data of every service call in an automation action tree.
+    """Targeted service names and entity IDs in an automation action tree.
 
-    Conditions (``if``/``choose`` conditions, ``while``/``until``) are skipped, so an
-    automation that only *checks* an entity's state is not treated as controlling it.
+    Conditions (``if``/``choose`` conditions, ``while``/``until``) are skipped, as are
+    notification/observation text payloads (e.g. ``notify`` ``data.message``), so an
+    automation that only *checks* or *reports* an entity is not treated as controlling it.
     """
     found: list[str] = []
     if isinstance(node, list):
         for item in node:
             found.extend(_service_call_targets(item))
     elif isinstance(node, dict):
-        service = node.get("action", node.get("service"))
+        service = node.get("action") or node.get("service")
         if isinstance(service, str) and "." in service:
-            found.append(
-                json.dumps(
-                    [service, node.get("target"), node.get("entity_id"), node.get("data")],
-                    default=str,
-                )
-            )
+            domain = service.split(".", 1)[0].strip().lower()
+            if "{" in service or domain not in _OBSERVATION_DOMAINS:
+                found.extend(_extract_target_tokens(service))
+                found.extend(_extract_target_tokens(node.get("target")))
+                found.extend(_extract_target_tokens(node.get("entity_id")))
+                data = node.get("data")
+                if isinstance(data, dict):
+                    found.extend(_extract_target_tokens(data.get("entity_id")))
         for key, value in node.items():
-            if key not in _CONDITION_KEYS and isinstance(value, (list, dict)):
+            if (
+                key not in _CONDITION_KEYS
+                and key not in ("target", "data")
+                and isinstance(value, (list, dict))
+            ):
                 found.extend(_service_call_targets(value))
     return found
 
@@ -1854,11 +1876,14 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
                     continue
                 raw = getattr(ent, "raw_config", None)
                 if isinstance(raw, dict):
-                    called = _service_call_targets(raw.get("actions", raw.get("action")))
-                    hit = any(t in blob for t in targets for blob in called)
+                    called = set(_service_call_targets(raw.get("actions", raw.get("action"))))
+                    hit = any(t.strip().lower() in called for t in targets)
                 else:
-                    refs = getattr(ent, "referenced_entities", set()) or set()
-                    hit = any(t in refs for t in targets)
+                    refs = {
+                        str(r).strip().lower()
+                        for r in (getattr(ent, "referenced_entities", set()) or set())
+                    }
+                    hit = any(t.strip().lower() in refs for t in targets)
                 if hit:
                     conflicts.append(
                         {
