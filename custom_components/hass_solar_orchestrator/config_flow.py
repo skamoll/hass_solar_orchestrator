@@ -19,21 +19,27 @@ from homeassistant.helpers.selector import (
     NumberSelector,
     NumberSelectorConfig,
     NumberSelectorMode,
+    SelectSelector,
+    SelectSelectorConfig,
+    SelectSelectorMode,
     TextSelector,
     TextSelectorConfig,
     TextSelectorType,
 )
 
 from .const import (
+    BATTERY_SOC_SCALES,
     CONF_BATTERY_POWER_ENTITY,
     CONF_BATTERY_SLACK_W,
     CONF_BATTERY_SOC_ENTITY,
+    CONF_BATTERY_SOC_SCALE,
     CONF_CLIMATE_ENTITY,
     CONF_CLOUD_BATTERY_POWER_ENTITY,
     CONF_CLOUD_BATTERY_SOC_ENTITY,
     CONF_CLOUD_GRID_POWER_ENTITY,
     CONF_CLOUD_PV_POWER_ENTITY,
     CONF_EV_BATTERY_KWH,
+    CONF_EV_BATTERY_SOC_FLOOR,
     CONF_EV_CHARGING_ENTITY,
     CONF_EV_CONNECTED_ENTITY,
     CONF_EV_CURRENT_ENTITY,
@@ -81,7 +87,9 @@ from .const import (
     CONF_TARIFF_PRICE_ENTITY,
     CONF_WEATHER_ENTITY,
     DEFAULT_BATTERY_SLACK_W,
+    DEFAULT_BATTERY_SOC_SCALE,
     DEFAULT_EV_BATTERY_KWH,
+    DEFAULT_EV_BATTERY_SOC_FLOOR,
     DEFAULT_EV_GRID_ASSIST_BLOCK_P1,
     DEFAULT_EV_GRID_ASSIST_ENABLED,
     DEFAULT_EV_GRID_ASSIST_FALLING_W_PER_MIN,
@@ -188,6 +196,8 @@ class SolarOrchestratorConfigFlow(ConfigFlow, domain=DOMAIN):
                     CONF_EVAL_INTERVAL_SECONDS: DEFAULT_EVAL_INTERVAL_SECONDS,
                     CONF_STALE_TIMEOUT_SECONDS: DEFAULT_STALE_TIMEOUT_SECONDS,
                     CONF_HOUSE_SOC_FLOOR: DEFAULT_HOUSE_SOC_FLOOR,
+                    CONF_EV_BATTERY_SOC_FLOOR: DEFAULT_EV_BATTERY_SOC_FLOOR,
+                    CONF_BATTERY_SOC_SCALE: DEFAULT_BATTERY_SOC_SCALE,
                     CONF_EV_TARGET_SOC: DEFAULT_EV_TARGET_SOC,
                     CONF_EV_MIN_AMPS: DEFAULT_EV_MIN_AMPS,
                     CONF_EV_MAX_AMPS: DEFAULT_EV_MAX_AMPS,
@@ -253,6 +263,7 @@ class SolarOrchestratorOptionsFlow(OptionsFlow):
                 (CONF_EV_GRID_ASSIST_FALLING_W_PER_MIN, 0.0, 500.0),
                 (CONF_EV_GRID_ASSIST_SUNSET_GUARD_MINUTES, 0.0, 180.0),
                 (CONF_EV_GRID_ASSIST_MAX_STARTS_PER_HOUR, 1.0, 10.0),
+                (CONF_EV_BATTERY_SOC_FLOOR, 0.0, 100.0),
             )
             for key, low, high in assist_bounds:
                 if key in user_input:
@@ -475,6 +486,32 @@ class SolarOrchestratorOptionsFlow(OptionsFlow):
                         step=5,
                         mode=NumberSelectorMode.BOX,
                         unit_of_measurement="min",
+                    )
+                ),
+                vol.Required(
+                    CONF_EV_BATTERY_SOC_FLOOR,
+                    default=float(src.get(CONF_EV_BATTERY_SOC_FLOOR, DEFAULT_EV_BATTERY_SOC_FLOOR)),
+                ): NumberSelector(
+                    NumberSelectorConfig(
+                        min=0,
+                        max=100,
+                        step=5,
+                        mode=NumberSelectorMode.BOX,
+                        unit_of_measurement="%",
+                    )
+                ),
+                vol.Required(
+                    CONF_BATTERY_SOC_SCALE,
+                    default=str(
+                        src.get(CONF_BATTERY_SOC_SCALE, DEFAULT_BATTERY_SOC_SCALE)
+                        if src.get(CONF_BATTERY_SOC_SCALE) in BATTERY_SOC_SCALES
+                        else DEFAULT_BATTERY_SOC_SCALE
+                    ),
+                ): SelectSelector(
+                    SelectSelectorConfig(
+                        options=list(BATTERY_SOC_SCALES),
+                        mode=SelectSelectorMode.DROPDOWN,
+                        translation_key="battery_soc_scale",
                     )
                 ),
                 vol.Required(

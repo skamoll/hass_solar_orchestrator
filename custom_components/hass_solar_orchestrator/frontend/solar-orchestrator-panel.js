@@ -939,8 +939,20 @@ class SolarOrchestratorPanel extends HTMLElement {
             <h3>⏲️ Límites operativos <span class="help-tip" title="Umbrales principales de batería, cargador VE, termo y depuradora.">?</span></h3>
             <div class="limits-grid">
               <div class="limit-box">
-                <label for="inp-soc-floor">🔋 Suelo batería casa <span class="help-tip" title="Por debajo de este SOC la carga de la batería no se desvía a otras cargas. No protege la descarga: esa reserva se fija en el inversor. Se compara con la entidad de SOC configurada y en su misma escala.">?</span></label>
-                <div class="inp-unit"><input id="inp-soc-floor" data-cfg="house_soc_floor" type="number" min="10" max="90"><span class="muted">%</span></div>
+                <label for="inp-soc-floor">🔋 Suelo carga batería <span class="help-tip" title="Por debajo de este SOC no se desvía potencia de carga de la batería a otras cargas. No protege la descarga: esa reserva se fija en el inversor. Se compara directamente en la escala configurada.">?</span></label>
+                <div class="inp-unit"><input id="inp-soc-floor" data-cfg="house_soc_floor" type="number" min="0" max="100"><span class="muted">%</span></div>
+              </div>
+              <div class="limit-box">
+                <label for="inp-ev-soc-floor">🚗🔋 Reserva mínima VE <span class="help-tip" title="Mínimo de batería en la escala configurada para que el VE use apoyo o recupere potencia de carga; con reserva baja solo se permite solar neta sostenida sin gastar batería.">?</span></label>
+                <div class="inp-unit"><input id="inp-ev-soc-floor" data-cfg="ev_battery_soc_floor" type="number" min="0" max="100"><span class="muted">%</span></div>
+              </div>
+              <div class="limit-box">
+                <label for="sel-soc-scale">📏 Escala SoC batería <span class="help-tip" title="Escala del sensor de SoC configurado. Nunca se convierte implícitamente entre SOC útil y SOC de batería.">?</span></label>
+                <select id="sel-soc-scale" data-cfg="battery_soc_scale">
+                  <option value="configured">Sensor configurado</option>
+                  <option value="usable">SOC útil (relativo)</option>
+                  <option value="battery">SOC total batería (BMS)</option>
+                </select>
               </div>
               <div class="limit-box">
                 <label for="inp-ev-max">🚗 Amperios máx. VE</label>
@@ -1137,7 +1149,7 @@ class SolarOrchestratorPanel extends HTMLElement {
       q("adv-body").hidden = !this._advOpen;
     });
     this.shadowRoot.querySelectorAll("[data-cfg]").forEach((el) => {
-      const evName = el.type === "checkbox" ? "change" : "input";
+      const evName = el.type === "checkbox" || el.tagName === "SELECT" ? "change" : "input";
       el.addEventListener(evName, (e) => {
         const key = e.target.dataset.cfg;
         if (e.target.type === "checkbox") {
@@ -1732,7 +1744,10 @@ class SolarOrchestratorPanel extends HTMLElement {
     if (evBar) evBar.style.width = `${Math.min(100, Math.max(0, Number(s.ev_soc || 0)))}%`;
     const semTmw = s.solar_forecast_tomorrow_kwh ?? "—";
     const socFlr = (d.config || {}).house_soc_floor ?? 20;
-    setTxt("st-hero-sub", `🍃 Previsión mañana: ${semTmw} kWh · Reserva actual: ${socFlr}% equilibrada`);
+    const evSocFlr = (d.config || {}).ev_battery_soc_floor ?? 10;
+    const socSrc = p.battery_soc_source || s.battery_soc_source || "none";
+    const socScale = p.battery_soc_scale || (d.config || {}).battery_soc_scale || "configured";
+    setTxt("st-hero-sub", `🍃 Previsión mañana: ${semTmw} kWh · Reserva VE: ${evSocFlr}% · Suelo carga: ${socFlr}% · SoC: ${socSrc} (${socScale})`);
 
     setTxt("val-termo-temp", s.heater_temp_c !== null && s.heater_temp_c !== undefined ? Number(s.heater_temp_c).toFixed(1) : "—");
     setTxt("val-termo-pwr", p.heater_thermostat_idle ? "Reposo termostato" : this._fmtW(s.heater_power_w));
@@ -1751,6 +1766,13 @@ class SolarOrchestratorPanel extends HTMLElement {
     ];
     if (p.ev_solar_fraction_today_pct !== null && p.ev_solar_fraction_today_pct !== undefined) {
       assistParts.push(`Solar VE hoy: ${Number(p.ev_solar_fraction_today_pct).toFixed(0)}%`);
+    }
+    if (p.ev_wait_reason) {
+      assistParts.push(`Estado: ${p.ev_wait_reason}`);
+    }
+    const shDiffs = p.shadow_comparison?.shadow_active ? (p.shadow_comparison.differences || []) : [];
+    if (shDiffs.length) {
+      assistParts.push(`Sombra vs vivo: ${shDiffs.join("; ")}`);
     }
     setTxt("val-ev-assist", assistParts.join(" · "));
 

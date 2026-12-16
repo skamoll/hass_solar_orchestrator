@@ -101,7 +101,9 @@
           "ev_grid_assist_max_price_eur": "Precio máximo de tarifa para apoyo VE (EUR/kWh, 0 = sin límite)",
           "ev_grid_assist_falling_w_per_min": "Umbral de caída de producción solar (W/min, 0 = desactivado)",
           "ev_grid_assist_sunset_guard_minutes": "Margen de seguridad antes del ocaso (minutos)",
-          "ev_grid_assist_max_starts_per_hour": "Máximo arranques VE por hora antes de subir margen"
+          "ev_grid_assist_max_starts_per_hour": "Máximo arranques VE por hora antes de subir margen",
+          "ev_battery_soc_floor": "Reserva mínima de batería para VE (%)",
+          "battery_soc_scale": "Escala de SoC de batería (sin conversión implícita)"
         }
       }
     },
@@ -109,6 +111,15 @@
       "invalid_month_day": "Usa el formato MM-DD con una fecha válida (p. ej. 05-01).",
       "invalid_number": "Introduce un número válido.",
       "out_of_range": "El valor está fuera del rango permitido."
+    }
+  },
+  "selector": {
+    "battery_soc_scale": {
+      "options": {
+        "configured": "Escala del sensor configurado (sin confirmar)",
+        "usable": "SOC útil (relativo a reserva del inversor)",
+        "battery": "SOC total de batería (BMS)"
+      }
     }
   },
   "issues": {
@@ -136,6 +147,7 @@
       "ev_solar_fraction_today": { "name": "Fracción solar carga VE hoy" },
       "pool_minutes_today": { "name": "Tiempo depuradora hoy" },
       "telemetry_source": { "name": "Fuente de telemetría" },
+      "ev_wait_reason": { "name": "Motivo de espera VE" },
       "traffic_light": { "name": "Semáforo global" },
       "icp_headroom": { "name": "Margen ICP disponible" },
       "estimated_savings_today": { "name": "Ahorro estimado hoy" },
@@ -160,10 +172,19 @@
           "paused": "Pausado",
           "manual_total": "Manual total (pausa completa)"
         }
+      },
+      "battery_soc_scale": {
+        "name": "Escala de SoC de batería",
+        "state": {
+          "configured": "Escala del sensor configurado",
+          "usable": "SOC útil (relativo)",
+          "battery": "SOC total de batería (BMS)"
+        }
       }
     },
     "number": {
       "house_soc_floor": { "name": "Suelo SoC batería casa" },
+      "ev_battery_soc_floor": { "name": "Reserva mínima de batería para VE" },
       "ev_target_soc": { "name": "SoC objetivo vehículo" },
       "ev_max_amps": { "name": "Intensidad máxima VE" },
       "heater_target_temp": { "name": "Temperatura objetivo termo" },

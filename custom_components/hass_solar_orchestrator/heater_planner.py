@@ -477,6 +477,7 @@ def build_heater_plan(
     base_load_w_by_hour: Mapping[int, float],
     import_limit_w: float | None,
     max_grid_price_eur: float | None = None,
+    ev_grid_w_by_hour: Mapping[datetime, float] | None = None,
 ) -> HeaterPlan:
     """Cheapest schedule that keeps the water at ``comfort_temp_c`` at every comfort time.
 
@@ -523,6 +524,7 @@ def build_heater_plan(
     prices = [price_by_hour.get(k) for k in hour_keys]
     demand = [float(demand_l_by_hour.get(ls.hour, 0.0)) * hours[i] for i, ls in enumerate(local)]
     base_w = [float(base_load_w_by_hour.get(ls.hour, 400.0)) for ls in local]
+    ev_grid_w = [float((ev_grid_w_by_hour or {}).get(k, 0.0)) for k in hour_keys]
     p_kw = model.power_w / 1000.0
     decay = [math.exp(-model.k_per_h * h) for h in hours]
 
@@ -585,7 +587,9 @@ def build_heater_plan(
         return (
             not grid[i]
             and i not in unusable
-            and (import_limit_w is None or base_w[i] + model.power_w <= import_limit_w)
+            and (
+                import_limit_w is None or base_w[i] + ev_grid_w[i] + model.power_w <= import_limit_w
+            )
             and (max_grid_price_eur is None or prices[i] is None or prices[i] <= max_grid_price_eur)
         )
 

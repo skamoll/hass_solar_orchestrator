@@ -10,9 +10,11 @@ from .const import (
     DEFAULT_AUX_SHED_HOLD_SECONDS,
     DEFAULT_BATTERY_DISCHARGE_SHED_W,
     DEFAULT_BATTERY_SLACK_W,
+    DEFAULT_BATTERY_SOC_SCALE,
     DEFAULT_BOOT_GRACE_SECONDS,
     DEFAULT_CONTRACTED_POWER_W,
     DEFAULT_EMERGENCY_IMPORT_W,
+    DEFAULT_EV_BATTERY_SOC_FLOOR,
     DEFAULT_EV_GRID_ASSIST_BLOCK_P1,
     DEFAULT_EV_GRID_ASSIST_ENABLED,
     DEFAULT_EV_GRID_ASSIST_FALLING_W_PER_MIN,
@@ -144,7 +146,13 @@ class EnergySnapshot:
 
     solar_sample_time: datetime | None = None
     battery_sample_time: datetime | None = None
+    battery_soc_sample_time: datetime | None = None
+    battery_soc_source: str = ""
+    battery_soc_entity: str = ""
+    battery_configured: bool = False
+    battery_sensor_invalid: bool = False
     ev_sample_time: datetime | None = None
+    ev_sensor_invalid: bool = False
     ev_at_home: bool = False
     solar_forecast_today_kwh: float | None = None
     solar_forecast_tomorrow_kwh: float | None = None
@@ -172,6 +180,8 @@ class OrchestratorConfig:
     stale_timeout_seconds: int = DEFAULT_STALE_TIMEOUT_SECONDS
     ev_stale_hold_seconds: int = 60
     house_soc_floor: float = DEFAULT_HOUSE_SOC_FLOOR
+    ev_battery_soc_floor: float = DEFAULT_EV_BATTERY_SOC_FLOOR
+    battery_soc_scale: str = DEFAULT_BATTERY_SOC_SCALE
     ev_target_soc: float = DEFAULT_EV_TARGET_SOC
     ev_min_amps: int = DEFAULT_EV_MIN_AMPS
     ev_max_amps: int = DEFAULT_EV_MAX_AMPS
@@ -480,3 +490,13 @@ class DispatchPlan:
     ev_solar_fraction_today_pct: float | None = None
     ev_extra_start_margin_amps: int = 0
     ev_grid_assist_status: str = "disabled"
+    house_soc_floor: float = DEFAULT_HOUSE_SOC_FLOOR
+    ev_battery_soc_floor: float = DEFAULT_EV_BATTERY_SOC_FLOOR
+    battery_soc_scale: str = DEFAULT_BATTERY_SOC_SCALE
+    battery_soc_source: str = ""
+    battery_soc_entity: str = ""
+    battery_soc_used: float | None = None
+    battery_low_reserve: bool = False
+    ev_wait_reason: str = ""
+    wait_reasons: dict[str, str] = field(default_factory=dict)
+    shadow_comparison: dict[str, object] = field(default_factory=dict)

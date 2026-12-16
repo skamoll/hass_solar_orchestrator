@@ -44,6 +44,17 @@ NUMBERS: tuple[OrchestratorNumberDescription, ...] = (
         set_fn=lambda c, v: setattr(c, "house_soc_floor", float(v)),
     ),
     OrchestratorNumberDescription(
+        key="ev_battery_soc_floor",
+        translation_key="ev_battery_soc_floor",
+        native_min_value=0,
+        native_max_value=100,
+        native_step=5,
+        native_unit_of_measurement=PERCENTAGE,
+        mode=NumberMode.SLIDER,
+        get_fn=lambda c: c.ev_battery_soc_floor,
+        set_fn=lambda c, v: setattr(c, "ev_battery_soc_floor", float(v)),
+    ),
+    OrchestratorNumberDescription(
         key="ev_target_soc",
         translation_key="ev_target_soc",
         native_min_value=20,

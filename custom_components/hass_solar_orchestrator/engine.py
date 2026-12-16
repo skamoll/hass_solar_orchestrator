@@ -70,30 +70,75 @@ def compute_voltage(snapshot: EnergySnapshot, config: OrchestratorConfig) -> flo
     return config.nominal_voltage_v
 
 
+def _is_battery_power_reliable(snapshot: EnergySnapshot, config: OrchestratorConfig) -> bool:
+    """Return True if battery power telemetry is present, valid, and fresh."""
+    if snapshot.battery_sensor_invalid or snapshot.battery_power_w is None:
+        return False
+    if snapshot.battery_sample_time is not None:
+        age = (snapshot.now - snapshot.battery_sample_time).total_seconds()
+        return 0.0 <= age <= config.stale_timeout_seconds
+    return True
+
+
+def _is_battery_soc_reliable(snapshot: EnergySnapshot, config: OrchestratorConfig) -> bool:
+    """Return True if battery SoC telemetry is present, valid, and fresh."""
+    if snapshot.battery_sensor_invalid or snapshot.battery_soc is None:
+        return False
+    sample_ts = snapshot.battery_soc_sample_time or snapshot.battery_sample_time
+    if sample_ts is not None:
+        age = (snapshot.now - sample_ts).total_seconds()
+        return 0.0 <= age <= config.stale_timeout_seconds
+    return True
+
+
+def _battery_readings_reliable_for_increase(
+    snapshot: EnergySnapshot, config: OrchestratorConfig
+) -> bool:
+    """Return True when battery readings needed for load increases are reliable.
+
+    If a house has no battery configured/present, returns True so pure solar exports
+    keep working. If a battery is configured or partially reported, missing or stale
+    battery power/SoC readings block battery-dependent increases.
+    """
+    if snapshot.battery_sensor_invalid:
+        return False
+    if snapshot.battery_configured:
+        return _is_battery_power_reliable(snapshot, config) and _is_battery_soc_reliable(
+            snapshot, config
+        )
+    if snapshot.battery_power_w is not None and not _is_battery_soc_reliable(snapshot, config):
+        return False
+    if snapshot.battery_soc is not None and not _is_battery_power_reliable(snapshot, config):
+        return False
+    if snapshot.battery_sample_time is not None and not _is_battery_power_reliable(
+        snapshot, config
+    ):
+        return False
+    return snapshot.battery_soc_sample_time is None or _is_battery_soc_reliable(snapshot, config)
+
+
 def compute_usable_surplus_w(snapshot: EnergySnapshot, config: OrchestratorConfig) -> float:
     """Compute usable solar surplus (W) respecting house battery SoC floor.
 
     Positive grid_power_w means importing; negative means exporting.
     Negative battery_power_w means charging; positive means discharging.
+    Never implicitly converts between usable SoC and total battery SoC, and never
+    coerces missing/stale SoC or battery power into reclaimable surplus.
     """
     if snapshot.grid_power_w is None:
         return 0.0
 
     export_w = -snapshot.grid_power_w
-    bat_w = snapshot.battery_power_w if snapshot.battery_power_w is not None else 0.0
-    soc = snapshot.battery_soc if snapshot.battery_soc is not None else 0.0
+    if not (
+        _is_battery_power_reliable(snapshot, config) and _is_battery_soc_reliable(snapshot, config)
+    ):
+        return export_w
 
-    # A frozen battery reading (e.g. stuck at -3 kW charging) must never be reclaimed
-    # as surplus: it would start loads that are really fed by the grid.
-    battery_fresh = True
-    if snapshot.battery_sample_time is not None:
-        bat_age_s = (snapshot.now - snapshot.battery_sample_time).total_seconds()
-        battery_fresh = 0.0 <= bat_age_s <= config.stale_timeout_seconds
+    bat_w = snapshot.battery_power_w
+    soc = snapshot.battery_soc
+    assert bat_w is not None and soc is not None
 
-    battery_charge_reclaim_w = 0.0
-    if bat_w < 0.0 and soc >= config.house_soc_floor and battery_fresh:
-        battery_charge_reclaim_w = -bat_w
-
+    battery_charge_reclaim_w = -bat_w if (bat_w < 0.0 and soc >= config.house_soc_floor) else 0.0
     slack_w = (
         config.battery_slack_w
         if soc >= (config.house_soc_floor + config.battery_slack_soc_margin)
@@ -107,18 +152,30 @@ def _compute_ev_available_surplus_w(
     config: OrchestratorConfig,
     ev_fresh: bool,
 ) -> float:
-    """Compute EV-available solar surplus (W); battery discharge counts as import."""
+    """Compute EV-available solar surplus (W); battery discharge counts as import.
+
+    EV charging never diverts battery charging power while at or below the EV reserve
+    (<= ev_battery_soc_floor) or below the house charge floor (< house_soc_floor).
+    """
     if snapshot.grid_power_w is None:
         return 0.0
     export_w = -snapshot.grid_power_w
-    bat_w = snapshot.battery_power_w if snapshot.battery_power_w is not None else 0.0
-    soc = snapshot.battery_soc if snapshot.battery_soc is not None else 0.0
-    battery_fresh = True
-    if snapshot.battery_sample_time is not None:
-        bat_age_s = (snapshot.now - snapshot.battery_sample_time).total_seconds()
-        battery_fresh = 0.0 <= bat_age_s <= config.stale_timeout_seconds
+    bat_power_ok = _is_battery_power_reliable(snapshot, config)
+    bat_soc_ok = _is_battery_soc_reliable(snapshot, config)
+    bat_w = (
+        snapshot.battery_power_w if (snapshot.battery_power_w is not None and bat_power_ok) else 0.0
+    )
     battery_charge_reclaim_w = (
-        -bat_w if (bat_w < 0.0 and soc >= config.house_soc_floor and battery_fresh) else 0.0
+        -bat_w
+        if (
+            bat_power_ok
+            and bat_soc_ok
+            and snapshot.battery_soc is not None
+            and bat_w < 0.0
+            and snapshot.battery_soc > config.ev_battery_soc_floor
+            and snapshot.battery_soc >= config.house_soc_floor
+        )
+        else 0.0
     )
     battery_discharge_w = max(0.0, bat_w)
     ev_power_now = snapshot.ev_power_w if (snapshot.ev_charging and ev_fresh) else 0.0
@@ -207,12 +264,18 @@ def _ev_grid_assist_block_reason(
     degraded: bool,
     ev_fresh: bool,
     bat_discharge_w: float,
+    ev_low_reserve: bool = False,
+    battery_reliable: bool = True,
 ) -> str | None:
     """Return guard failure reason preventing EV grid assist, or None if allowed."""
     if not config.ev_grid_assist_enabled:
         return "disabled"
     if degraded or not ev_fresh:
         return "stale"
+    if not battery_reliable:
+        return "battery_telemetry"
+    if ev_low_reserve:
+        return "low_reserve"
     if bat_discharge_w > config.battery_discharge_shed_w:
         return "battery"
     if config.ev_grid_assist_block_p1:
@@ -277,6 +340,8 @@ def _is_local_fresh(snapshot: EnergySnapshot, config: OrchestratorConfig) -> boo
 
 def _is_ev_fresh(snapshot: EnergySnapshot, config: OrchestratorConfig) -> bool:
     """Return True if EV charger telemetry is fresh (or no EV timestamp is tracked)."""
+    if snapshot.ev_sensor_invalid:
+        return False
     if snapshot.ev_sample_time is None:
         return True
     age = (snapshot.now - snapshot.ev_sample_time).total_seconds()
@@ -700,6 +765,221 @@ def evaluate_profile_preview(
     }
 
 
+def _resolve_ev_wait(
+    *,
+    snapshot: EnergySnapshot,
+    config: OrchestratorConfig,
+    state: OrchestratorState,
+    effective_mode: OperatingMode,
+    degraded: bool,
+    ev_fresh: bool,
+    battery_reliable: bool,
+    ev_low_reserve: bool,
+    ev_ext_paused: bool,
+    in_boot_grace: bool,
+    handoff_active: bool,
+    settling_rem_s: int,
+    reasons: list[str],
+    ev_grid_assist_status: str,
+    rec_ev_amps: int,
+    ev_grid_assist_w: float,
+) -> tuple[str, str]:
+    """Return (machine_wait_reason, human_explanation) for the EV charger."""
+    in_modulated = bool(snapshot.ev_mode and "minima" in snapshot.ev_mode.lower())
+    if effective_mode == OperatingMode.MANUAL_TOTAL:
+        return ("manual_total", "Manual total activo: control VE en pausa.")
+    if effective_mode == OperatingMode.PAUSED:
+        return ("paused", "Orquestador pausado: Trydan en FV Exclusivo.")
+    if effective_mode == OperatingMode.HOUSE_PRIORITY:
+        return ("house_priority", "Prioridad casa/batería: Trydan en FV Exclusivo.")
+    if in_boot_grace:
+        return ("boot_grace", "Gracia de arranque activa: sin cambios físicos.")
+    if degraded:
+        return ("degraded_telemetry", "Telemetría local degradada: arranques congelados.")
+    if ev_ext_paused:
+        return ("external_override", "Pausa por cambio externo en el cargador.")
+    if "ev" in config.blocked_loads:
+        return ("blocked", "Carga del VE bloqueada por configuración.")
+    if state.ev_quarantined:
+        return ("quarantined", "VE en cuarentena por seguridad.")
+    if not snapshot.ev_connected:
+        return ("not_connected", "Vehículo desconectado.")
+    if snapshot.ev_soc is not None and snapshot.ev_soc >= config.ev_target_soc:
+        return (
+            "target_soc_reached",
+            f"Objetivo BYD alcanzado ({snapshot.ev_soc:.0f}% >= {config.ev_target_soc:.0f}%).",
+        )
+    if not ev_fresh:
+        return ("ev_telemetry_stale", "Telemetría del cargador VE no disponible u obsoleta.")
+    if "heater_comfort_priority" in reasons:
+        return ("comfort_heater_priority", "Esperando prioridad de agua caliente.")
+    if effective_mode in (OperatingMode.AUTO_SOLAR, OperatingMode.OBSERVING):
+        return ("auto_solar_mode_3", f"Modo {effective_mode.value}: Trydan en FV Exclusivo.")
+    if "ev_blocked_battery_telemetry_unreliable" in reasons or not battery_reliable:
+        return (
+            "battery_telemetry_unreliable",
+            "Falta lectura fiable de batería para aumentar carga.",
+        )
+    soc_txt = f"{snapshot.battery_soc:.0f}%" if snapshot.battery_soc is not None else "—"
+    low_res_cmp = (
+        "<="
+        if snapshot.battery_soc is not None and snapshot.battery_soc >= config.ev_battery_soc_floor
+        else "<"
+    )
+    if "ev_blocked_low_reserve_battery_discharge" in reasons or (
+        "ev_low_reserve_battery_discharge" in reasons
+        and "ev_hold_min_run_6a" not in reasons
+        and "ev_waiting_settle_before_drop" not in reasons
+    ):
+        return (
+            "low_reserve_battery_discharging",
+            f"Reserva baja ({soc_txt} {low_res_cmp} {config.ev_battery_soc_floor:.0f}%)"
+            " con descarga de batería.",
+        )
+    if handoff_active:
+        return ("handoff_waiting", "Esperando confirmación de cesión de potencia.")
+    if settling_rem_s > 0:
+        return ("settling", f"Esperando estabilización ({settling_rem_s} s).")
+    if "ev_start_holding" in reasons or "ev_step_up_holding" in reasons:
+        return (
+            "holding_sustained_surplus",
+            "Esperando excedente solar sostenido antes de arrancar/subir.",
+        )
+    if "force_ev_waiting_min_stop" in reasons or (
+        not in_modulated
+        and state.ev_stopped_at is not None
+        and (snapshot.now - state.ev_stopped_at).total_seconds() < config.ev_min_stop_seconds
+    ):
+        return ("min_stop", "Esperando tiempo mínimo de parada anti-ciclos.")
+    if "ev_hold_min_run_6a" in reasons:
+        return ("min_run_hold", "Manteniendo 6 A hasta completar tiempo mínimo de marcha.")
+    if any(
+        r.endswith((":icp_headroom", ":icp_low")) or r == "force_ev_paused_icp_overload"
+        for r in reasons
+    ):
+        return ("icp_headroom", "Esperando margen ICP disponible.")
+    if any(
+        r.endswith(":decrease_this_tick") or r == "force_ev_deferred_after_shed" for r in reasons
+    ):
+        return ("decrease_this_tick", "Diferido tras reducción en el mismo ciclo.")
+    if any(
+        r.endswith(":ev_settle")
+        or r in ("ev_waiting_settle_before_drop", "force_ev_step_up_settling")
+        for r in reasons
+    ):
+        return ("settling", "Esperando asentamiento entre comandos del cargador.")
+    if any(r.startswith("ev_waits_for_priority:") for r in reasons):
+        return ("waiting_priority", "Esperando turno frente a carga de mayor prioridad.")
+    if ev_grid_assist_status == "active":
+        return (
+            "grid_assist_active",
+            f"VE {rec_ev_amps} A · Apoyo red {round(ev_grid_assist_w)} W "
+            f"(EWMA {round(state.ev_surplus_ewma_w or 0.0)} W).",
+        )
+    if ev_grid_assist_status == "stopped_low_avg":
+        return ("stopped_low_avg", f"VE {rec_ev_amps} A · Parado por media solar baja.")
+    if "ev_wait_low_reserve_no_net_solar" in reasons or (ev_low_reserve and not in_modulated):
+        return (
+            "low_reserve_no_net_solar",
+            f"Reserva baja ({soc_txt} {low_res_cmp} {config.ev_battery_soc_floor:.0f}%): "
+            "sin solar neta sostenida.",
+        )
+    if not in_modulated and effective_mode == OperatingMode.AUTO_EV_MODULATED:
+        return ("insufficient_surplus", "Esperando excedente solar suficiente para arrancar.")
+    if ev_grid_assist_status.startswith("blocked:") and ev_grid_assist_status != "blocked:disabled":
+        block_code = ev_grid_assist_status.split(":", 1)[1]
+        return (
+            f"grid_assist_blocked_{block_code}",
+            f"VE {rec_ev_amps} A · Apoyo red bloqueado ({block_code}).",
+        )
+    if "ev_safety_paused_to_mode_3" in reasons:
+        if ev_low_reserve:
+            return (
+                "low_reserve_no_net_solar",
+                f"Reserva baja ({soc_txt} {low_res_cmp} {config.ev_battery_soc_floor:.0f}%): "
+                "sin solar neta sostenida.",
+            )
+        return (
+            "insufficient_surplus",
+            "Sin excedente solar suficiente: paso a FV Exclusivo.",
+        )
+    if snapshot.ev_min_amps_a >= config.ev_max_amps and in_modulated:
+        return ("max_amps_reached", f"VE al máximo configurado ({rec_ev_amps} A).")
+    return (
+        "charging" if in_modulated else "ready",
+        f"VE {rec_ev_amps} A (reserva VE {int(config.ev_battery_soc_floor)}%, "
+        f"suelo carga {int(config.house_soc_floor)}%).",
+    )
+
+
+def _build_shadow_comparison(
+    *,
+    snapshot: EnergySnapshot,
+    rec_ev_amps: int,
+    rec_heater_on: bool,
+    rec_pool_on: bool,
+    simulated_actions: list[LoadAction],
+    ev_wait_reason: str,
+    is_shadow: bool,
+) -> dict[str, object]:
+    """Compare live actuator state against shadow-proposed state without sending orders."""
+    live_in_mod = bool(snapshot.ev_mode and "minima" in snapshot.ev_mode.lower())
+    live_mode = 2 if live_in_mod else (3 if snapshot.ev_mode else None)
+    proposed_mode = live_mode
+    for act in simulated_actions:
+        if act.target == "ev_mode" and act.value is not None:
+            proposed_mode = int(act.value)
+
+    differences: list[str] = []
+    if snapshot.ev_connected:
+        if proposed_mode is not None and live_mode is not None and proposed_mode != live_mode:
+            differences.append(f"EV modo: vivo={live_mode} vs propuesta={proposed_mode}")
+        if rec_ev_amps != snapshot.ev_min_amps_a:
+            differences.append(
+                f"EV A min: vivo={snapshot.ev_min_amps_a}A vs propuesta={rec_ev_amps}A"
+            )
+    if rec_heater_on != snapshot.heater_on:
+        differences.append(
+            f"Termo: vivo={'ON' if snapshot.heater_on else 'OFF'} vs "
+            f"propuesta={'ON' if rec_heater_on else 'OFF'}"
+        )
+    if rec_pool_on != snapshot.pool_on:
+        differences.append(
+            f"Depuradora: vivo={'ON' if snapshot.pool_on else 'OFF'} vs "
+            f"propuesta={'ON' if rec_pool_on else 'OFF'}"
+        )
+    return {
+        "shadow_active": is_shadow,
+        "diverges": bool(differences or simulated_actions),
+        "ev_wait_reason": ev_wait_reason,
+        "live": {
+            "ev_mode": snapshot.ev_mode,
+            "ev_charging": snapshot.ev_charging,
+            "ev_current_a": snapshot.ev_current_a,
+            "ev_min_amps_a": snapshot.ev_min_amps_a,
+            "ev_power_w": round(snapshot.ev_power_w, 1),
+            "heater_on": snapshot.heater_on,
+            "pool_on": snapshot.pool_on,
+        },
+        "proposed": {
+            "ev_mode": proposed_mode,
+            "ev_amps": rec_ev_amps,
+            "heater_on": rec_heater_on,
+            "pool_on": rec_pool_on,
+            "actions": [
+                {
+                    "target": a.target,
+                    "action": a.action,
+                    "value": a.value,
+                    "reason": a.reason,
+                }
+                for a in simulated_actions
+            ],
+        },
+        "differences": differences,
+    }
+
+
 def evaluate(
     snapshot: EnergySnapshot,
     config: OrchestratorConfig,
@@ -783,6 +1063,15 @@ def evaluate(
         and (snapshot.now - state.ev_stale_since).total_seconds() >= config.ev_stale_hold_seconds
     )
 
+    bat_power_reliable = _is_battery_power_reliable(snapshot, config)
+    bat_soc_reliable = _is_battery_soc_reliable(snapshot, config)
+    battery_reliable = _battery_readings_reliable_for_increase(snapshot, config)
+    ev_low_reserve = (
+        bat_soc_reliable
+        and snapshot.battery_soc is not None
+        and snapshot.battery_soc <= config.ev_battery_soc_floor
+    )
+
     raw_surplus_w = compute_usable_surplus_w(snapshot, config)
     usable_surplus_w = raw_surplus_w - max(0.0, state.virtual_reserved_w)
     voltage_v = compute_voltage(snapshot, config)
@@ -795,9 +1084,7 @@ def evaluate(
         ev_fresh=ev_fresh,
         ev_avail_surplus_w=ev_avail_surplus_w,
     )
-    ev_budget_w = usable_surplus_w + (
-        snapshot.ev_power_w if (snapshot.ev_charging and ev_fresh) else 0.0
-    )
+    ev_budget_w = ev_avail_surplus_w - max(0.0, state.virtual_reserved_w)
     icp_headroom_w, icp_ratio_pct = _compute_icp(snapshot, config, state.virtual_reserved_w)
 
     handoff_active = False
@@ -1018,7 +1305,7 @@ def evaluate(
         # V3-M02: shower_veto blocks optimization turn_off, NEVER electrical safety cuts
         if (
             snapshot.heater_on
-            and state.heater_solar_owned
+            and (state.heater_solar_owned or (force_safety and state.heater_comfort_owned))
             and not _is_protected("heater")
             and (force_safety or (not shower_veto_active and _cycle_lock_remaining("heater") == 0))
         ):
@@ -1187,6 +1474,9 @@ def evaluate(
     ev_grid_assist_w = 0.0
     ev_grid_assist_status = "disabled" if not config.ev_grid_assist_enabled else "standby"
 
+    if effective_mode != OperatingMode.AUTO_EV_MODULATED or degraded or comfort_priority:
+        state.ev_step_down_confirm_count = 0
+
     if effective_mode == OperatingMode.MANUAL_TOTAL:
         reasons.append("manual_total_active_zero_commands")
     elif effective_mode == OperatingMode.PAUSED:
@@ -1328,7 +1618,7 @@ def evaluate(
                                 value=up_cap_a,
                                 reason="force_ev",
                             ),
-                            nominal_delta_w=(up_cap_a - snapshot.ev_min_amps_a) * voltage_v,
+                            nominal_delta_w=max(0.0, up_cap_a * voltage_v - ev_draw_w),
                         )
                         _ev_cmd_mark()
     else:
@@ -1345,7 +1635,12 @@ def evaluate(
             or (snapshot.now - state.last_ev_command_at).total_seconds() >= config.settle_seconds
         )
         grid_import_w = max(0.0, snapshot.grid_power_w or 0.0)
-        bat_discharge_w = max(0.0, snapshot.battery_power_w or 0.0)
+        bat_discharge_w = (
+            max(0.0, snapshot.battery_power_w)
+            if (snapshot.battery_power_w is not None and bat_power_reliable)
+            else 0.0
+        )
+        effective_import_w = grid_import_w + bat_discharge_w
         aux_over_budget = (
             grid_import_w > config.import_shed_threshold_w
             or bat_discharge_w > config.battery_discharge_shed_w
@@ -1401,7 +1696,28 @@ def evaluate(
             _ensure_trydan_safe("auto_solar_single_loop_mode_3")
             reasons.append("trydan_local_fv_exclusivo")
         elif is_modulated_mode:
-            emergency_import = grid_import_w >= config.emergency_import_w or icp_low
+            low_reserve_discharging = (
+                not ev_ext_paused
+                and ev_wants_solar
+                and ev_fresh
+                and in_modulated
+                and ev_low_reserve
+                and bat_discharge_w > 0.0
+            )
+            if low_reserve_discharging:
+                state.ev_step_down_confirm_count += 1
+            else:
+                state.ev_step_down_confirm_count = 0
+            sustained_low_reserve_discharge = (
+                low_reserve_discharging and state.ev_step_down_confirm_count >= 2
+            )
+            emergency_import = (
+                grid_import_w >= config.emergency_import_w
+                or effective_import_w >= config.emergency_import_w
+                or icp_low
+                or (ev_low_reserve and bat_discharge_w > config.battery_discharge_shed_w)
+                or sustained_low_reserve_discharge
+            )
             min_run_elapsed = (
                 state.ev_started_at is None
                 or (snapshot.now - state.ev_started_at).total_seconds() >= config.ev_min_run_seconds
@@ -1429,6 +1745,8 @@ def evaluate(
                     )
                     _mark_decrease("ev")
                     _ev_cmd_mark(stopped=True)
+                    if _is_load_active("ev"):
+                        state.ev_step_down_confirm_count = 0
                     reasons.append(reason_plan)
                 else:
                     rec_ev_amps = config.ev_min_amps
@@ -1464,8 +1782,12 @@ def evaluate(
                 reasons.append("ev_not_connected_or_full")
                 _ensure_trydan_safe("ev_idle_or_full")
             elif not ev_fresh:
-                if (grid_import_w > config.import_shed_threshold_w or icp_low) and in_modulated:
-                    _ev_safety_import_reduce(grid_import_w)
+                if (
+                    grid_import_w > config.import_shed_threshold_w
+                    or bat_discharge_w > config.battery_discharge_shed_w
+                    or icp_low
+                ) and in_modulated:
+                    _ev_safety_import_reduce(effective_import_w)
                 else:
                     _handle_stale_ev_fallback(in_modulated)
             elif not in_modulated:
@@ -1477,7 +1799,23 @@ def evaluate(
                 if stop_elapsed:
                     ev_increase_kind = "start"
             elif emergency_import:
-                _ev_safety_import_reduce(grid_import_w)
+                if config.ev_grid_assist_enabled:
+                    assist_block = _ev_grid_assist_block_reason(
+                        snapshot,
+                        config,
+                        state,
+                        degraded=degraded,
+                        ev_fresh=ev_fresh,
+                        bat_discharge_w=bat_discharge_w,
+                        ev_low_reserve=ev_low_reserve,
+                        battery_reliable=battery_reliable,
+                    )
+                    if assist_block is not None:
+                        ev_grid_assist_status = f"blocked:{assist_block}"
+                        reasons.append(f"ev_grid_assist_blocked:{assist_block}")
+                if ev_low_reserve and bat_discharge_w > 0.0:
+                    reasons.append("ev_low_reserve_battery_discharge")
+                _ev_safety_import_reduce(effective_import_w)
             elif config.ev_grid_assist_enabled:
                 p_min_w = config.ev_min_amps * voltage_v
                 keep_threshold_w = p_min_w * (1.0 - config.ev_grid_assist_max_fraction)
@@ -1503,8 +1841,9 @@ def evaluate(
                     degraded=degraded,
                     ev_fresh=ev_fresh,
                     bat_discharge_w=bat_discharge_w,
+                    ev_low_reserve=ev_low_reserve,
+                    battery_reliable=battery_reliable,
                 )
-                effective_import_w = grid_import_w + bat_discharge_w
                 max_assist_w = p_min_w * config.ev_grid_assist_max_fraction
                 assist_import_limit_w = max(
                     config.import_shed_threshold_w,
@@ -1516,9 +1855,12 @@ def evaluate(
                     if (
                         grid_import_w > config.import_shed_threshold_w
                         or bat_discharge_w > config.battery_discharge_shed_w
+                        or (ev_low_reserve and bat_discharge_w > 0.0)
                     ):
                         reasons.append(f"ev_grid_assist_blocked:{assist_block}")
-                        _ev_safety_import_reduce(max(grid_import_w, bat_discharge_w))
+                        if ev_low_reserve and bat_discharge_w > 0.0:
+                            reasons.append("ev_low_reserve_battery_discharge")
+                        _ev_safety_import_reduce(effective_import_w)
                     else:
                         ev_increase_kind = "step_up"
                 elif low_avg_expired:
@@ -1588,9 +1930,16 @@ def evaluate(
                         ev_grid_assist_status = "standby"
                     if grid_import_w <= config.import_shed_threshold_w:
                         ev_increase_kind = "step_up"
-            elif grid_import_w > config.import_shed_threshold_w or icp_low:
+            elif (
+                grid_import_w > config.import_shed_threshold_w
+                or bat_discharge_w > config.battery_discharge_shed_w
+                or (ev_low_reserve and bat_discharge_w > 0.0)
+                or icp_low
+            ):
                 reasons.append("ev_grid_assist_blocked:disabled")
-                _ev_safety_import_reduce(grid_import_w)
+                if ev_low_reserve and bat_discharge_w > 0.0:
+                    reasons.append("ev_low_reserve_battery_discharge")
+                _ev_safety_import_reduce(effective_import_w)
             else:
                 ev_increase_kind = "step_up"
 
@@ -1844,6 +2193,10 @@ def evaluate(
                 return None
             spare_w = _available_surplus_w()
             if load_id == "heater":
+                if snapshot.battery_configured and not bat_power_reliable:
+                    if "battery_telemetry_unreliable" not in reasons:
+                        reasons.append("battery_telemetry_unreliable")
+                    return None
                 if not (
                     heater_controllable
                     and config.heater_enabled
@@ -1861,6 +2214,10 @@ def evaluate(
                     "delta": config.heater_nominal_w,
                 }
             if load_id == "pool":
+                if snapshot.battery_configured and not bat_power_reliable:
+                    if "battery_telemetry_unreliable" not in reasons:
+                        reasons.append("battery_telemetry_unreliable")
+                    return None
                 if not (
                     pool_controllable
                     and config.pool_enabled
@@ -1881,10 +2238,17 @@ def evaluate(
                 }
             if ev_increase_kind is None:
                 return None
+            if not battery_reliable:
+                reasons.append("ev_blocked_battery_telemetry_unreliable")
+                return None
+            if ev_low_reserve and bat_discharge_w > 0.0:
+                reasons.append("ev_blocked_low_reserve_battery_discharge")
+                return None
             auto_w, victims = _reclaim_from_lower("ev")
             ev_spare_w = ev_budget_w - float(tick["granted_w"])
             if ev_increase_kind == "start":
                 extra_a = state.ev_extra_start_margin_amps if config.ev_grid_assist_enabled else 0
+                req_amps = max(config.ev_min_amps, config.ev_start_amps + extra_a)
                 start_a = min(
                     config.ev_max_amps,
                     max(config.ev_min_amps, math.floor(ev_spare_w / voltage_v)),
@@ -1894,10 +2258,11 @@ def evaluate(
                     "own": ev_spare_w,
                     "auto": auto_w,
                     "victims": victims,
-                    "req": (config.ev_start_amps + extra_a) * voltage_v + config.step_up_margin_w,
+                    "req": req_amps * voltage_v + config.step_up_margin_w,
                     "delta": start_a * voltage_v,
                     "amps": start_a,
                 }
+            ev_draw_w = snapshot.ev_power_w if (snapshot.ev_charging and ev_fresh) else 0.0
             own_target_a = min(
                 config.ev_max_amps,
                 math.floor((ev_spare_w - config.step_up_margin_w) / voltage_v),
@@ -1914,13 +2279,14 @@ def evaluate(
                 step_a = min(config.ev_max_step_up_amps, pot_target_a - snapshot.ev_min_amps_a)
                 if step_a <= 0:
                     return None
+            target_a = snapshot.ev_min_amps_a + step_a
             return {
-                "own": spare_w,
+                "own": ev_spare_w,
                 "auto": auto_w,
                 "victims": victims,
-                "req": step_a * voltage_v + config.step_up_margin_w,
-                "delta": step_a * voltage_v,
-                "amps": snapshot.ev_min_amps_a + step_a,
+                "req": target_a * voltage_v + config.step_up_margin_w,
+                "delta": max(0.0, target_a * voltage_v - ev_draw_w),
+                "amps": target_a,
             }
 
         def _fire_increase(load_id: str, cand: dict[str, object]) -> None:
@@ -2022,6 +2388,8 @@ def evaluate(
                 req_w = float(cand["req"])  # type: ignore[arg-type]
                 if own_w + sum(w for _, w in victims) < req_w:
                     setattr(state, attr, None)
+                    if load_id == "ev" and ev_low_reserve:
+                        reasons.append("ev_wait_low_reserve_no_net_solar")
                     continue
                 if blocked_by is not None:
                     # A higher-priority load is competing for this power: it goes first.
@@ -2240,24 +2608,52 @@ def evaluate(
         ),
     )
 
+    ev_wait_reason, ev_wait_text = _resolve_ev_wait(
+        snapshot=snapshot,
+        config=config,
+        state=state,
+        effective_mode=effective_mode,
+        degraded=degraded,
+        ev_fresh=ev_fresh,
+        battery_reliable=battery_reliable,
+        ev_low_reserve=ev_low_reserve,
+        ev_ext_paused=ev_ext_paused,
+        in_boot_grace=in_boot_grace,
+        handoff_active=handoff_active,
+        settling_rem_s=settling_rem_s,
+        reasons=reasons,
+        ev_grid_assist_status=ev_grid_assist_status,
+        rec_ev_amps=rec_ev_amps,
+        ev_grid_assist_w=ev_grid_assist_w,
+    )
+    wait_reasons = {
+        "ev": ev_wait_reason,
+        "heater": (
+            "holding"
+            if "heater_export_holding" in reasons
+            else "comfort_waiting"
+            if "heater_comfort_waiting" in reasons
+            else "quarantined"
+            if state.heater_quarantined
+            else "shower_veto"
+            if shower_veto_active
+            else "none"
+        ),
+        "pool": (
+            "holding"
+            if "pool_export_holding" in reasons
+            else "cooldown"
+            if (state.pool_cooldown_until is not None and snapshot.now < state.pool_cooldown_until)
+            else "quota_exhausted"
+            if state.pool_minutes_today >= config.pool_daily_max_minutes
+            else "out_of_season"
+            if not pool_in_season
+            else "none"
+        ),
+    }
+
     ev_why = (
-        "Modo Sombra: proponiendo sin actuar."
-        if not _is_load_active("ev")
-        else (
-            f"VE {rec_ev_amps} A · Apoyo red {round(ev_grid_assist_w)} W "
-            f"(EWMA {round(state.ev_surplus_ewma_w or 0.0)} W)."
-            if ev_grid_assist_status == "active"
-            else (
-                f"VE {rec_ev_amps} A · Apoyo red bloqueado "
-                f"({ev_grid_assist_status.split(':', 1)[1]})."
-                if ev_grid_assist_status.startswith("blocked:")
-                else (
-                    f"VE {rec_ev_amps} A · Parado por media solar baja."
-                    if ev_grid_assist_status == "stopped_low_avg"
-                    else f"VE {rec_ev_amps} A (suelo batería {int(config.house_soc_floor)}%)."
-                )
-            )
-        )
+        f"Modo Sombra (sin actuar): {ev_wait_text}" if not _is_load_active("ev") else ev_wait_text
     )
     why_by_device = {
         "house": "Prioridad #1 inamovible: el consumo doméstico nunca se recorta.",
@@ -2274,8 +2670,23 @@ def evaluate(
         "battery": _sample_age_s(
             snapshot.now, snapshot.battery_sample_time or snapshot.local_sample_time
         ),
+        "battery_soc": _sample_age_s(
+            snapshot.now,
+            snapshot.battery_soc_sample_time
+            or snapshot.battery_sample_time
+            or snapshot.local_sample_time,
+        ),
         "ev": _sample_age_s(snapshot.now, snapshot.ev_sample_time),
     }
+    shadow_comparison = _build_shadow_comparison(
+        snapshot=snapshot,
+        rec_ev_amps=rec_ev_amps,
+        rec_heater_on=rec_heater_on,
+        rec_pool_on=rec_pool_on,
+        simulated_actions=simulated_actions,
+        ev_wait_reason=ev_wait_reason,
+        is_shadow=(is_global_passive or not _is_load_active("ev")),
+    )
 
     heater_draw = _effective_heater_draw_w(snapshot, config, state)
     mode_prefix = (
@@ -2396,6 +2807,16 @@ def evaluate(
                 state.ev_extra_start_margin_amps if config.ev_grid_assist_enabled else 0
             ),
             ev_grid_assist_status=ev_grid_assist_status,
+            house_soc_floor=config.house_soc_floor,
+            ev_battery_soc_floor=config.ev_battery_soc_floor,
+            battery_soc_scale=config.battery_soc_scale,
+            battery_soc_source=snapshot.battery_soc_source or snapshot.telemetry_source.value,
+            battery_soc_entity=snapshot.battery_soc_entity,
+            battery_soc_used=snapshot.battery_soc,
+            battery_low_reserve=ev_low_reserve,
+            ev_wait_reason=ev_wait_reason,
+            wait_reasons=wait_reasons,
+            shadow_comparison=shadow_comparison,
         ),
         state,
     )

@@ -25,9 +25,11 @@ from homeassistant.loader import async_get_integration
 from homeassistant.util import dt as dt_util
 
 from .const import (
+    BATTERY_SOC_SCALES,
     CONF_BATTERY_POWER_ENTITY,
     CONF_BATTERY_SLACK_W,
     CONF_BATTERY_SOC_ENTITY,
+    CONF_BATTERY_SOC_SCALE,
     CONF_BOOT_GRACE_SECONDS,
     CONF_CLIMATE_ENTITY,
     CONF_CLOUD_BATTERY_POWER_ENTITY,
@@ -36,6 +38,7 @@ from .const import (
     CONF_CLOUD_PV_POWER_ENTITY,
     CONF_CONTRACTED_POWER_W,
     CONF_EV_BATTERY_KWH,
+    CONF_EV_BATTERY_SOC_FLOOR,
     CONF_EV_CHARGING_ENTITY,
     CONF_EV_CONNECTED_ENTITY,
     CONF_EV_CURRENT_ENTITY,
@@ -85,9 +88,11 @@ from .const import (
     CONF_TARIFF_PRICE_ENTITY,
     CONF_WEATHER_ENTITY,
     DEFAULT_BATTERY_SLACK_W,
+    DEFAULT_BATTERY_SOC_SCALE,
     DEFAULT_BOOT_GRACE_SECONDS,
     DEFAULT_CONTRACTED_POWER_W,
     DEFAULT_EV_BATTERY_KWH,
+    DEFAULT_EV_BATTERY_SOC_FLOOR,
     DEFAULT_EV_GRID_ASSIST_BLOCK_P1,
     DEFAULT_EV_GRID_ASSIST_ENABLED,
     DEFAULT_EV_GRID_ASSIST_FALLING_W_PER_MIN,
@@ -238,6 +243,7 @@ _NUMBER_SETTINGS = {
     "contracted_power_w": (1000, math.inf),
     "icp_margin_w": (0, math.inf),
     "house_soc_floor": (0, 100),
+    "ev_battery_soc_floor": (0, 100),
     "ev_target_soc": (20, 100),
     "ev_max_amps": (6, 32),
     "battery_slack_w": (0, 600),
@@ -294,7 +300,8 @@ def _service_call_targets(node: Any) -> list[str]:
         if isinstance(service, str) and "." in service:
             found.append(
                 json.dumps(
-                    [node.get("target"), node.get("entity_id"), node.get("data")], default=str
+                    [service, node.get("target"), node.get("entity_id"), node.get("data")],
+                    default=str,
                 )
             )
         for key, value in node.items():
@@ -370,6 +377,14 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
                 opts.get(CONF_STALE_TIMEOUT_SECONDS, DEFAULT_STALE_TIMEOUT_SECONDS)
             ),
             house_soc_floor=float(opts.get(CONF_HOUSE_SOC_FLOOR, DEFAULT_HOUSE_SOC_FLOOR)),
+            ev_battery_soc_floor=float(
+                opts.get(CONF_EV_BATTERY_SOC_FLOOR, DEFAULT_EV_BATTERY_SOC_FLOOR)
+            ),
+            battery_soc_scale=(
+                str(opts[CONF_BATTERY_SOC_SCALE])
+                if opts.get(CONF_BATTERY_SOC_SCALE) in BATTERY_SOC_SCALES
+                else DEFAULT_BATTERY_SOC_SCALE
+            ),
             ev_target_soc=float(opts.get(CONF_EV_TARGET_SOC, DEFAULT_EV_TARGET_SOC)),
             ev_min_amps=int(opts.get(CONF_EV_MIN_AMPS, DEFAULT_EV_MIN_AMPS)),
             ev_max_amps=int(opts.get(CONF_EV_MAX_AMPS, DEFAULT_EV_MAX_AMPS)),
@@ -512,6 +527,7 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
                 *_CLOCK_SETTINGS,
                 *_MONTH_DAY_SETTINGS,
                 "tariff_mode",
+                "battery_soc_scale",
                 "heater_comfort_times",
                 "heater_comfort_schedule",
             )
@@ -670,6 +686,8 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
             "heater_enabled": self.config.heater_enabled,
             "pool_enabled": self.config.pool_enabled,
             "house_soc_floor": self.config.house_soc_floor,
+            "ev_battery_soc_floor": self.config.ev_battery_soc_floor,
+            "battery_soc_scale": self.config.battery_soc_scale,
             "ev_target_soc": self.config.ev_target_soc,
             "ev_max_amps": self.config.ev_max_amps,
             "heater_target_temp_c": self.config.heater_target_temp_c,
@@ -797,12 +815,19 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
         return val, ts
 
     def _read_float(self, entity_id: str | None) -> float | None:
+        return self._read_float_with_ts(entity_id)[0]
+
+    def _read_float_with_ts(self, entity_id: str | None) -> tuple[float | None, datetime | None]:
         if not entity_id:
-            return None
+            return None, None
         st = self.hass.states.get(entity_id)
         if st is None or st.state in ("unknown", "unavailable", "none", ""):
-            return None
-        return _finite_float(st.state)
+            return None, None
+        val = _finite_float(st.state)
+        if val is None:
+            return None, None
+        ts = getattr(st, "last_reported", None) or getattr(st, "last_updated", None)
+        return val, ts
 
     def _read_bool(self, entity_id: str | None) -> bool:
         if not entity_id:
@@ -825,8 +850,17 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
         solar_w, solar_ts = self._read_float_w(data.get(CONF_SOLAR_POWER_ENTITY))
         load_w, _ = self._read_float_w(data.get(CONF_LOAD_POWER_ENTITY))
         grid_w, grid_ts = self._read_float_w(data.get(CONF_GRID_POWER_ENTITY))
-        bat_w, bat_ts = self._read_float_w(data.get(CONF_BATTERY_POWER_ENTITY))
-        bat_soc = self._read_float(data.get(CONF_BATTERY_SOC_ENTITY))
+        bat_power_entity = data.get(CONF_BATTERY_POWER_ENTITY)
+        bat_soc_entity = data.get(CONF_BATTERY_SOC_ENTITY)
+        bat_w, bat_ts = self._read_float_w(bat_power_entity)
+        bat_soc, bat_soc_ts = self._read_float_with_ts(bat_soc_entity)
+        battery_configured = bool(bat_power_entity or bat_soc_entity)
+        battery_soc_entity_used = str(bat_soc_entity) if bat_soc_entity else ""
+        battery_soc_source = (
+            "modbus"
+            if (bat_soc_entity and bat_soc is not None)
+            else ("unavailable" if bat_soc_entity else "none")
+        )
 
         def _is_fresh(ts: datetime | None) -> bool:
             return (
@@ -837,6 +871,7 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
         critical_invalid = any(not _is_fresh(ts) for ts in (grid_ts, solar_ts))
         source = TelemetrySource.MODBUS
         local_ts = grid_ts or solar_ts
+        battery_sensor_invalid = False
 
         if grid_w is None or solar_w is None:
             cloud_solar_w, cloud_solar_ts = self._read_float_w(data.get(CONF_CLOUD_PV_POWER_ENTITY))
@@ -844,7 +879,8 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
             cloud_bat_w, cloud_bat_ts = self._read_float_w(
                 data.get(CONF_CLOUD_BATTERY_POWER_ENTITY)
             )
-            cloud_soc = self._read_float(data.get(CONF_CLOUD_BATTERY_SOC_ENTITY))
+            cloud_soc_entity = data.get(CONF_CLOUD_BATTERY_SOC_ENTITY)
+            cloud_soc, cloud_soc_ts = self._read_float_with_ts(cloud_soc_entity)
             fresh_cloud_solar = cloud_solar_w if _is_fresh(cloud_solar_ts) else None
             fresh_cloud_grid = cloud_grid_w if _is_fresh(cloud_grid_ts) else None
             fresh_cloud_bat = cloud_bat_w if _is_fresh(cloud_bat_ts) else None
@@ -852,13 +888,38 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
                 solar_w = solar_w if solar_w is not None else fresh_cloud_solar
                 grid_w = grid_w if grid_w is not None else fresh_cloud_grid
                 bat_w = bat_w if bat_w is not None else fresh_cloud_bat
-                bat_soc = bat_soc if bat_soc is not None else cloud_soc
+                if bat_soc is None and cloud_soc is not None:
+                    bat_soc = cloud_soc
+                    bat_soc_ts = cloud_soc_ts
+                    battery_soc_source = "cloud_fallback"
+                    battery_soc_entity_used = str(cloud_soc_entity or "")
                 source = TelemetrySource.CLOUD_FALLBACK
             else:
                 source = TelemetrySource.UNAVAILABLE
 
+        if source == TelemetrySource.MODBUS and battery_configured:
+            if bat_power_entity and (bat_w is None or not _is_fresh(bat_ts)):
+                battery_sensor_invalid = True
+            if bat_soc_entity and (bat_soc is None or not _is_fresh(bat_soc_ts)):
+                battery_sensor_invalid = True
+                if bat_soc is None:
+                    battery_soc_source = "unavailable"
+            if bat_soc_entity and bat_soc is not None and not _is_fresh(bat_soc_ts):
+                battery_soc_source = "stale"
+
         ev_min_raw = self._read_float(data.get(CONF_EV_MIN_CURRENT_ENTITY))
         ev_power_w, ev_ts = self._read_float_w(data.get(CONF_EV_POWER_ENTITY))
+        ev_connected_raw = self._read_str(data.get(CONF_EV_CONNECTED_ENTITY))
+        ev_mode_raw = self._read_str(data.get(CONF_EV_MODE_ENTITY))
+        ev_sensor_invalid = False
+        if data.get(CONF_EV_POWER_ENTITY) and (ev_power_w is None or not _is_fresh(ev_ts)):
+            ev_sensor_invalid = True
+        if data.get(CONF_EV_MIN_CURRENT_ENTITY) and ev_min_raw is None:
+            ev_sensor_invalid = True
+        if data.get(CONF_EV_CONNECTED_ENTITY) and ev_connected_raw not in ("on", "off"):
+            ev_sensor_invalid = True
+        if data.get(CONF_EV_MODE_ENTITY) and not ev_mode_raw:
+            ev_sensor_invalid = True
         tariff_entity = data.get(CONF_TARIFF_PRICE_ENTITY)
         tariff_price = self._read_float(tariff_entity)
         tariff_period: str | None = None
@@ -912,7 +973,13 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
             local_sample_time=local_ts,
             solar_sample_time=solar_ts,
             battery_sample_time=bat_ts,
+            battery_soc_sample_time=bat_soc_ts,
+            battery_soc_source=battery_soc_source,
+            battery_soc_entity=battery_soc_entity_used,
+            battery_configured=battery_configured,
+            battery_sensor_invalid=battery_sensor_invalid,
             ev_sample_time=ev_ts,
+            ev_sensor_invalid=ev_sensor_invalid,
             ev_at_home=ev_at_home,
             telemetry_source=source,
             ev_connected=self._read_bool(data.get(CONF_EV_CONNECTED_ENTITY)),
@@ -1546,8 +1613,8 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
                     and isinstance(value, str)
                     and is_valid_month_day(value)
                 )
-                or key == "tariff_mode"
-                and value in ("manual_20td", "sensor", "conservative")
+                or (key == "tariff_mode" and value in ("manual_20td", "sensor", "conservative"))
+                or (key == "battery_soc_scale" and value in BATTERY_SOC_SCALES)
             ):
                 updates[key] = value.strip() if key in _MONTH_DAY_SETTINGS else value
             elif key == "heater_comfort_times" and isinstance(value, str):
@@ -1597,6 +1664,8 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
             self.config.contracted_power_w = DEFAULT_CONTRACTED_POWER_W
             self.config.icp_margin_w = DEFAULT_ICP_MARGIN_W
             self.config.house_soc_floor = DEFAULT_HOUSE_SOC_FLOOR
+            self.config.ev_battery_soc_floor = DEFAULT_EV_BATTERY_SOC_FLOOR
+            self.config.battery_soc_scale = DEFAULT_BATTERY_SOC_SCALE
         if section in ("all", "loads"):
             self.config.ev_max_amps = DEFAULT_EV_MAX_AMPS
             self.config.heater_target_temp_c = DEFAULT_HEATER_TARGET_TEMP
@@ -1628,7 +1697,12 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
         keys = {
             "heater": (CONF_HEATER_SWITCH_ENTITY,),
             "pool": (CONF_POOL_SWITCH_ENTITY,),
-            "ev": (CONF_EV_MODE_ENTITY, CONF_EV_CURRENT_ENTITY, CONF_EV_MIN_CURRENT_ENTITY),
+            "ev": (
+                CONF_EV_MODE_ENTITY,
+                CONF_EV_CURRENT_ENTITY,
+                CONF_EV_MIN_CURRENT_ENTITY,
+                CONF_EV_MODE_SERVICE,
+            ),
         }.get(load_id, ())
         return tuple(str(data[k]) for k in keys if data.get(k))
 
@@ -1934,6 +2008,10 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
         ev_solar = {
             sl.start: sl.ev_solar_kwh / max(sl.fraction, 1e-6) for sl in self.hourly_plan.slots
         }
+        ev_grid_w = {
+            sl.start: sl.ev_grid_kwh / max(sl.fraction, 1e-6) * 1000.0
+            for sl in self.hourly_plan.slots
+        }
         surplus_w: dict[datetime, float] = {}
         for hour, kwh in pv_series.items():
             base = self._base_load.by_hour.get(hour.astimezone(tz).hour, 400.0)
@@ -1954,6 +2032,7 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
             import_limit_w=(
                 0.0 if heater_blocked else max(0.0, cfg.contracted_power_w - cfg.icp_margin_w)
             ),
+            ev_grid_w_by_hour=ev_grid_w,
         )
         if heater_blocked:
             self.heater_plan = replace(
@@ -2134,6 +2213,9 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
                 "grid_w": snap.grid_power_w if snap else None,
                 "battery_w": snap.battery_power_w if snap else None,
                 "battery_soc": snap.battery_soc if snap else None,
+                "battery_soc_source": snap.battery_soc_source if snap else "none",
+                "battery_soc_entity": snap.battery_soc_entity if snap else "",
+                "battery_soc_scale": self.config.battery_soc_scale,
                 "ev_power_w": snap.ev_power_w if snap else None,
                 "ev_soc": snap.ev_soc if snap else None,
                 "ev_current_a": snap.ev_current_a if snap else None,
@@ -2222,12 +2304,28 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
                 "ev_solar_fraction_today_pct": (plan.ev_solar_fraction_today_pct if plan else None),
                 "ev_extra_start_margin_amps": plan.ev_extra_start_margin_amps if plan else 0,
                 "ev_grid_assist_status": plan.ev_grid_assist_status if plan else "disabled",
+                "house_soc_floor": (plan.house_soc_floor if plan else self.config.house_soc_floor),
+                "ev_battery_soc_floor": (
+                    plan.ev_battery_soc_floor if plan else self.config.ev_battery_soc_floor
+                ),
+                "battery_soc_scale": (
+                    plan.battery_soc_scale if plan else self.config.battery_soc_scale
+                ),
+                "battery_soc_source": plan.battery_soc_source if plan else "",
+                "battery_soc_entity": plan.battery_soc_entity if plan else "",
+                "battery_soc_used": plan.battery_soc_used if plan else None,
+                "battery_low_reserve": plan.battery_low_reserve if plan else False,
+                "ev_wait_reason": plan.ev_wait_reason if plan else "",
+                "wait_reasons": plan.wait_reasons if plan else {},
+                "shadow_comparison": plan.shadow_comparison if plan else {},
             },
             "config": {
                 "ev_grid_assist_enabled": self.config.ev_grid_assist_enabled,
                 "contracted_power_w": self.config.contracted_power_w,
                 "icp_margin_w": self.config.icp_margin_w,
                 "house_soc_floor": self.config.house_soc_floor,
+                "ev_battery_soc_floor": self.config.ev_battery_soc_floor,
+                "battery_soc_scale": self.config.battery_soc_scale,
                 "ev_target_soc": self.config.ev_target_soc,
                 "ev_max_amps": self.config.ev_max_amps,
                 "heater_enabled": self.config.heater_enabled,

@@ -101,7 +101,9 @@
           "ev_grid_assist_max_price_eur": "Max tariff price for EV grid assist (EUR/kWh, 0 = no limit)",
           "ev_grid_assist_falling_w_per_min": "Falling solar trend threshold (W/min, 0 = off)",
           "ev_grid_assist_sunset_guard_minutes": "Sunset guard window before sunset (minutes)",
-          "ev_grid_assist_max_starts_per_hour": "Max EV starts per hour before raising start margin"
+          "ev_grid_assist_max_starts_per_hour": "Max EV starts per hour before raising start margin",
+          "ev_battery_soc_floor": "EV minimum battery reserve SoC (%)",
+          "battery_soc_scale": "Battery SoC scale (no implicit conversion)"
         }
       }
     },
@@ -109,6 +111,15 @@
       "invalid_month_day": "Use MM-DD format with a valid calendar date (e.g. 05-01).",
       "invalid_number": "Enter a valid number.",
       "out_of_range": "Value is outside the allowed range."
+    }
+  },
+  "selector": {
+    "battery_soc_scale": {
+      "options": {
+        "configured": "Configured sensor scale (unverified)",
+        "usable": "Usable SoC (relative to inverter reserve)",
+        "battery": "Total battery SoC (BMS)"
+      }
     }
   },
   "issues": {
@@ -136,6 +147,7 @@
       "ev_solar_fraction_today": { "name": "EV solar charge fraction today" },
       "pool_minutes_today": { "name": "Pool runtime today" },
       "telemetry_source": { "name": "Telemetry source" },
+      "ev_wait_reason": { "name": "EV wait reason" },
       "traffic_light": { "name": "Traffic light status" },
       "icp_headroom": { "name": "ICP headroom" },
       "estimated_savings_today": { "name": "Estimated savings today" },
@@ -160,10 +172,19 @@
           "paused": "Paused",
           "manual_total": "Manual total (full pause)"
         }
+      },
+      "battery_soc_scale": {
+        "name": "Battery SoC scale",
+        "state": {
+          "configured": "Configured sensor scale",
+          "usable": "Usable SoC (relative)",
+          "battery": "Total battery SoC (BMS)"
+        }
       }
     },
     "number": {
       "house_soc_floor": { "name": "House battery SoC floor" },
+      "ev_battery_soc_floor": { "name": "EV minimum battery reserve SoC" },
       "ev_target_soc": { "name": "Vehicle target SoC" },
       "ev_max_amps": { "name": "EV max current" },
       "heater_target_temp": { "name": "Water heater target temperature" },
