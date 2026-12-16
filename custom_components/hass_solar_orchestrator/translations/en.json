@@ -20,6 +20,7 @@
           "ev_current_entity": "EV charging current sensor (A)",
           "ev_min_current_entity": "EV minimum current number entity (A)",
           "ev_mode_entity": "EV solar mode sensor",
+          "ev_pause_switch_entity": "EV session pause switch (optional, on = paused, e.g. switch.trydan_pausar_sesion)",
           "ev_soc_entity": "Vehicle SoC sensor (%)",
           "ev_mode_service": "EV mode service (e.g. rest_command.trydan_modo_fv)",
           "heater_switch_entity": "Water heater switch entity",
@@ -56,6 +57,7 @@
           "ev_current_entity": "EV charging current sensor (A)",
           "ev_min_current_entity": "EV minimum current number entity (A)",
           "ev_mode_entity": "EV solar mode sensor",
+          "ev_pause_switch_entity": "EV session pause switch (optional, on = paused, e.g. switch.trydan_pausar_sesion)",
           "ev_soc_entity": "Vehicle SoC sensor (%)",
           "ev_mode_service": "EV mode service (e.g. rest_command.trydan_modo_fv)",
           "heater_switch_entity": "Water heater switch entity",
@@ -103,7 +105,8 @@
           "ev_grid_assist_sunset_guard_minutes": "Sunset guard window before sunset (minutes)",
           "ev_grid_assist_max_starts_per_hour": "Max EV starts per hour before raising start margin",
           "ev_battery_soc_floor": "EV minimum battery reserve SoC (%)",
-          "battery_soc_scale": "Battery SoC scale (no implicit conversion)"
+          "battery_soc_scale": "Battery SoC scale (no implicit conversion)",
+          "ev_pause_switch_entity": "EV session pause switch (optional, on = paused, e.g. switch.trydan_pausar_sesion)"
         }
       }
     },

@@ -57,6 +57,7 @@ from .const import (
     CONF_EV_MIN_CURRENT_ENTITY,
     CONF_EV_MODE_ENTITY,
     CONF_EV_MODE_SERVICE,
+    CONF_EV_PAUSE_SWITCH_ENTITY,
     CONF_EV_POWER_ENTITY,
     CONF_EV_SOC_ENTITY,
     CONF_EV_START_AMPS,
@@ -189,6 +190,9 @@ _PAST_TIMESTAMP_STATE_FIELDS: tuple[str, ...] = (
     "ev_started_at",
     "ev_stopped_at",
     "ev_step_up_since",
+    "ev_pause_requested_at",
+    "ev_pause_resume_requested_at",
+    "ev_pause_resume_since",
     "heater_export_since",
     "pool_export_since",
     "aux_shed_since",
@@ -341,8 +345,10 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
         self.runtime_state = OrchestratorState(started_at=dt_util.utcnow())
         self.blackbox: deque[dict[str, Any]] = deque(maxlen=MAX_BLACKBOX_ENTRIES)
         self._last_snapshot: EnergySnapshot | None = None
+        self._expected_ev_paused: bool | None = None
         self._expected_heater_on: bool | None = None
         self._expected_pool_on: bool | None = None
+        self._last_ev_pause_alert_ids: frozenset[str] = frozenset()
         self._weather_cache: list[dict[str, Any]] = []
         self._weather_cache_at: datetime | None = None
         self._weather_failures: int = 0
@@ -630,7 +636,14 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
             ev_assist_last_day=raw.get("ev_assist_last_day"),
             ev_start_timestamps=ev_start_timestamps,
             ev_extra_start_margin_amps=int(raw.get("ev_extra_start_margin_amps") or 0),
+            ev_pause_owned=raw.get("ev_pause_owned") is True,
+            ev_pause_confirmed=raw.get("ev_pause_confirmed") is True,
             **restored_timestamps,
+        )
+        self._expected_ev_paused = (
+            raw.get("expected_ev_paused")
+            if isinstance(raw.get("expected_ev_paused"), bool)
+            else None
         )
         self._expected_heater_on = (
             raw.get("expected_heater_on")
@@ -777,6 +790,9 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
         payload["mode_before_boost"] = self._mode_before_boost
         payload["planner_base_load_w"] = self._base_load.as_dict()
         payload["planner_shadow_history"] = [o.as_dict() for o in self._shadow.history]
+        payload["expected_ev_paused"] = self._expected_ev_paused
+        payload["ev_pause_owned"] = self.runtime_state.ev_pause_owned
+        payload["ev_pause_confirmed"] = self.runtime_state.ev_pause_confirmed
         payload["expected_heater_on"] = self._expected_heater_on
         payload["expected_pool_on"] = self._expected_pool_on
         for load in ("heater", "pool"):
@@ -842,6 +858,16 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
         if st is None or st.state in ("unknown", "unavailable", "none"):
             return ""
         return st.state
+
+    def _ev_pause_switch_entity(self) -> str | None:
+        """Return the configured EV pause switch, preferring entry.options over entry.data."""
+        if CONF_EV_PAUSE_SWITCH_ENTITY in self.entry.options:
+            raw = self.entry.options[CONF_EV_PAUSE_SWITCH_ENTITY]
+        else:
+            raw = self.entry.data.get(CONF_EV_PAUSE_SWITCH_ENTITY)
+        if isinstance(raw, str):
+            raw = raw.strip()
+        return str(raw) if raw else None
 
     def _build_snapshot(self) -> EnergySnapshot:
         data = self.entry.data
@@ -911,6 +937,11 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
         ev_power_w, ev_ts = self._read_float_w(data.get(CONF_EV_POWER_ENTITY))
         ev_connected_raw = self._read_str(data.get(CONF_EV_CONNECTED_ENTITY))
         ev_mode_raw = self._read_str(data.get(CONF_EV_MODE_ENTITY))
+        ev_pause_entity = self._ev_pause_switch_entity()
+        ev_pause_switch_configured = bool(ev_pause_entity)
+        ev_pause_raw = self._read_str(ev_pause_entity)
+        ev_pause_switch_available = (not ev_pause_entity) or (ev_pause_raw in ("on", "off"))
+        ev_paused = ev_pause_raw == "on"
         ev_sensor_invalid = False
         if data.get(CONF_EV_POWER_ENTITY) and (ev_power_w is None or not _is_fresh(ev_ts)):
             ev_sensor_invalid = True
@@ -989,6 +1020,9 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
             ev_min_amps_a=int(ev_min_raw) if ev_min_raw is not None else self.config.ev_min_amps,
             ev_mode=self._read_str(data.get(CONF_EV_MODE_ENTITY)),
             ev_soc=self._read_float(data.get(CONF_EV_SOC_ENTITY)),
+            ev_paused=ev_paused,
+            ev_pause_switch_configured=ev_pause_switch_configured,
+            ev_pause_switch_available=ev_pause_switch_available,
             heater_on=self._read_bool(data.get(CONF_HEATER_SWITCH_ENTITY)),
             heater_switch_available=(
                 not data.get(CONF_HEATER_SWITCH_ENTITY)
@@ -1018,6 +1052,35 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
     def _check_w_return_and_external(self, snapshot: EnergySnapshot) -> None:
         """Verify W-return feedback & detect external manual changes (M18/M19)."""
         now = snapshot.now
+        if (
+            self._expected_ev_paused is not None
+            and snapshot.ev_pause_switch_configured
+            and snapshot.ev_pause_switch_available
+            and snapshot.ev_paused != self._expected_ev_paused
+        ):
+            pending_confirm = (
+                self._expected_ev_paused is True
+                and not self.runtime_state.ev_pause_confirmed
+                and self.runtime_state.ev_pause_requested_at is not None
+            ) or (
+                self._expected_ev_paused is False
+                and self.runtime_state.ev_pause_resume_requested_at is not None
+            )
+            if not pending_confirm:
+                self.runtime_state.ev_external_override_until = now + timedelta(
+                    minutes=DEFAULT_EXTERNAL_OVERRIDE_MINUTES
+                )
+                self._expected_ev_paused = None
+                self.runtime_state.ev_pause_owned = False
+                self.runtime_state.ev_pause_confirmed = False
+                self.runtime_state.ev_pause_requested_at = None
+                self.runtime_state.ev_pause_resume_requested_at = None
+                self.runtime_state.ev_pause_resume_since = None
+                self._record_blackbox(
+                    "external_override",
+                    "Cambio externo detectado en pausa VE: control VE pausado 30 min",
+                    target="ev",
+                )
         if self._expected_heater_on is not None and self._read_str(
             self.entry.data.get(CONF_HEATER_SWITCH_ENTITY)
         ) in ("on", "off"):
@@ -1203,6 +1266,28 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
                             blocking=True,
                         )
                         setattr(self, f"_expected_{act.target}_on", act.action == "turn_on")
+                    elif act.target == "ev_pause" and act.action in ("turn_on", "turn_off"):
+                        entity_id = self._ev_pause_switch_entity()
+                        self._validate_target_entity(entity_id)
+                        if not entity_id.startswith("switch."):
+                            raise ServiceValidationError("Se requiere una entidad switch.")
+                        current = self._read_str(entity_id)
+                        if current not in ("on", "off"):
+                            raise ServiceValidationError("No consta el estado del interruptor.")
+                        if current == ("on" if act.action == "turn_on" else "off"):
+                            self._record_blackbox(
+                                "action_skipped",
+                                "El interruptor ya está en el estado solicitado.",
+                                target=act.target,
+                            )
+                            continue
+                        await self.hass.services.async_call(
+                            "switch",
+                            act.action,
+                            {"entity_id": entity_id},
+                            blocking=True,
+                        )
+                        self._expected_ev_paused = act.action == "turn_on"
                     elif act.target == "ev_min_amps" and act.action == "set":
                         entity_id = data.get(CONF_EV_MIN_CURRENT_ENTITY)
                         self._validate_target_entity(entity_id)
@@ -1342,7 +1427,23 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
         # Publish observations immediately, but commit switch-related transitions only
         # when the corresponding HA service actually returns successfully.
         pending_changes: dict[str, dict[str, Any]] = {}
+        ev_pause_keys = (
+            "ev_pause_owned",
+            "ev_pause_confirmed",
+            "ev_pause_requested_at",
+            "ev_pause_resume_requested_at",
+            "ev_pause_resume_since",
+            "ev_stopped_at",
+            "last_ev_command_at",
+        )
         for act in plan.actions:
+            if act.target == "ev_pause":
+                pending_changes["ev_pause"] = {
+                    key: getattr(next_state, key) for key in ev_pause_keys
+                }
+                for key in ev_pause_keys:
+                    setattr(next_state, key, getattr(previous_state, key))
+                continue
             if act.target not in ("heater", "pool"):
                 continue
             keys = [f"{act.target}_solar_owned", f"{act.target}_last_changed_at"]
@@ -1422,6 +1523,20 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
         except Exception:
             # The planner is advisory: a bug there must never disturb the control loop.
             _LOGGER.exception("Hourly planner failed; control loop unaffected")
+
+        ev_pause_alert_ids = frozenset(
+            a.alert_id
+            for a in plan.alerts
+            if a.alert_id
+            in ("ev_pause_not_stopped", "ev_resume_failed", "ev_pause_actuator_missing")
+        )
+        for alert in plan.alerts:
+            if (
+                alert.alert_id in ev_pause_alert_ids
+                and alert.alert_id not in self._last_ev_pause_alert_ids
+            ):
+                self._record_blackbox("alert", f"{alert.title}: {alert.detail}", target="ev")
+        self._last_ev_pause_alert_ids = ev_pause_alert_ids
 
         if plan.actions:
             await self._async_execute_actions(plan.actions, commit_action)
@@ -1701,10 +1816,20 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
                 CONF_EV_MODE_ENTITY,
                 CONF_EV_CURRENT_ENTITY,
                 CONF_EV_MIN_CURRENT_ENTITY,
+                CONF_EV_PAUSE_SWITCH_ENTITY,
                 CONF_EV_MODE_SERVICE,
             ),
         }.get(load_id, ())
-        return tuple(str(data[k]) for k in keys if data.get(k))
+        entities: list[str] = []
+        for key in keys:
+            val = (
+                self._ev_pause_switch_entity()
+                if key == CONF_EV_PAUSE_SWITCH_ENTITY
+                else data.get(key)
+            )
+            if val:
+                entities.append(str(val))
+        return tuple(entities)
 
     def detect_conflicts(self, load_id: str) -> list[dict[str, str]]:
         """Detect enabled HA automations that ACT on the same load (V3-M10).
@@ -1745,7 +1870,7 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
             return conflicts
         patterns = {
             "heater": ("termo", "energia_solar_termo", "termo_garantia_de_ducha"),
-            "ev": ("coche_control_continuo", "trydan_alimentar_control"),
+            "ev": ("coche_control_continuo", "trydan_alimentar_control", "trydan_pausar_sesion"),
             "pool": ("terraza_depuradora", "terraza_control_de_enchufe"),
         }
         keys = patterns.get(load_id, ())
@@ -2318,6 +2443,10 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
                 "ev_wait_reason": plan.ev_wait_reason if plan else "",
                 "wait_reasons": plan.wait_reasons if plan else {},
                 "shadow_comparison": plan.shadow_comparison if plan else {},
+                "ev_paused": plan.ev_paused if plan else False,
+                "ev_pause_owned": plan.ev_pause_owned if plan else False,
+                "ev_pause_confirmed": plan.ev_pause_confirmed if plan else False,
+                "ev_pause_switch_configured": (plan.ev_pause_switch_configured if plan else False),
             },
             "config": {
                 "ev_grid_assist_enabled": self.config.ev_grid_assist_enabled,

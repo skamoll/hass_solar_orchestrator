@@ -20,6 +20,7 @@
           "ev_current_entity": "Sensor de intensidad actual del coche (A)",
           "ev_min_current_entity": "Entidad number de intensidad mínima del cargador (A)",
           "ev_mode_entity": "Sensor del modo FV del cargador",
+          "ev_pause_switch_entity": "Interruptor de pausa de sesión VE (opcional, on = pausado, ej. switch.trydan_pausar_sesion)",
           "ev_soc_entity": "Sensor de SoC del vehículo (%)",
           "ev_mode_service": "Servicio de cambio de modo FV (ej. rest_command.trydan_modo_fv)",
           "heater_switch_entity": "Interruptor del termo eléctrico",
@@ -56,6 +57,7 @@
           "ev_current_entity": "Sensor de intensidad actual del coche (A)",
           "ev_min_current_entity": "Entidad number de intensidad mínima del cargador (A)",
           "ev_mode_entity": "Sensor del modo FV del cargador",
+          "ev_pause_switch_entity": "Interruptor de pausa de sesión VE (opcional, on = pausado, ej. switch.trydan_pausar_sesion)",
           "ev_soc_entity": "Sensor de SoC del vehículo (%)",
           "ev_mode_service": "Servicio de cambio de modo FV (ej. rest_command.trydan_modo_fv)",
           "heater_switch_entity": "Interruptor del termo eléctrico",
@@ -103,7 +105,8 @@
           "ev_grid_assist_sunset_guard_minutes": "Margen de seguridad antes del ocaso (minutos)",
           "ev_grid_assist_max_starts_per_hour": "Máximo arranques VE por hora antes de subir margen",
           "ev_battery_soc_floor": "Reserva mínima de batería para VE (%)",
-          "battery_soc_scale": "Escala de SoC de batería (sin conversión implícita)"
+          "battery_soc_scale": "Escala de SoC de batería (sin conversión implícita)",
+          "ev_pause_switch_entity": "Interruptor de pausa de sesión VE (opcional, on = pausado, ej. switch.trydan_pausar_sesion)"
         }
       }
     },

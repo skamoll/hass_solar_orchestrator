@@ -112,6 +112,10 @@ SENSORS: tuple[OrchestratorSensorDescription, ...] = (
             "ev_wait_reason": p.ev_wait_reason,
             "wait_reasons": dict(p.wait_reasons),
             "shadow_comparison": dict(p.shadow_comparison),
+            "ev_paused": p.ev_paused,
+            "ev_pause_owned": p.ev_pause_owned,
+            "ev_pause_confirmed": p.ev_pause_confirmed,
+            "ev_pause_switch_configured": p.ev_pause_switch_configured,
         },
     ),
     OrchestratorSensorDescription(
@@ -287,6 +291,10 @@ SENSORS: tuple[OrchestratorSensorDescription, ...] = (
             "battery_soc_used": p.battery_soc_used,
             "battery_low_reserve": p.battery_low_reserve,
             "shadow_comparison": dict(p.shadow_comparison),
+            "ev_paused": p.ev_paused,
+            "ev_pause_owned": p.ev_pause_owned,
+            "ev_pause_confirmed": p.ev_pause_confirmed,
+            "ev_pause_switch_configured": p.ev_pause_switch_configured,
         },
     ),
 )

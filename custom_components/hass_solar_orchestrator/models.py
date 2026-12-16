@@ -24,10 +24,12 @@ from .const import (
     DEFAULT_EV_GRID_ASSIST_STOP_AFTER_SECONDS,
     DEFAULT_EV_GRID_ASSIST_SUNSET_GUARD_MINUTES,
     DEFAULT_EV_GRID_ASSIST_TAU_SECONDS,
+    DEFAULT_EV_LOW_RESERVE_CONFIRM_COUNT,
     DEFAULT_EV_MAX_AMPS,
     DEFAULT_EV_MIN_AMPS,
     DEFAULT_EV_MIN_RUN_SECONDS,
     DEFAULT_EV_MIN_STOP_SECONDS,
+    DEFAULT_EV_PAUSE_CONFIRM_SECONDS,
     DEFAULT_EV_START_AMPS,
     DEFAULT_EV_TARGET_SOC,
     DEFAULT_EXPORT_COMP_EUR,
@@ -127,6 +129,9 @@ class EnergySnapshot:
     ev_min_amps_a: int = 6
     ev_mode: str = ""
     ev_soc: float | None = None
+    ev_paused: bool = False
+    ev_pause_switch_configured: bool = False
+    ev_pause_switch_available: bool = True
 
     heater_on: bool = False
     # False when the switch reports unavailable/unknown: "off" is then not a real off.
@@ -194,6 +199,8 @@ class OrchestratorConfig:
     settle_seconds: int = DEFAULT_SETTLE_SECONDS
     ev_min_run_seconds: int = DEFAULT_EV_MIN_RUN_SECONDS
     ev_min_stop_seconds: int = DEFAULT_EV_MIN_STOP_SECONDS
+    ev_pause_confirm_seconds: int = DEFAULT_EV_PAUSE_CONFIRM_SECONDS
+    ev_low_reserve_confirm_count: int = DEFAULT_EV_LOW_RESERVE_CONFIRM_COUNT
 
     ev_grid_assist_enabled: bool = DEFAULT_EV_GRID_ASSIST_ENABLED
     ev_grid_assist_max_fraction: float = DEFAULT_EV_GRID_ASSIST_MAX_FRACTION
@@ -308,6 +315,11 @@ class OrchestratorState:
     ev_stopped_at: datetime | None = None
     ev_step_up_since: datetime | None = None
     ev_step_down_confirm_count: int = 0
+    ev_pause_owned: bool = False
+    ev_pause_confirmed: bool = False
+    ev_pause_requested_at: datetime | None = None
+    ev_pause_resume_requested_at: datetime | None = None
+    ev_pause_resume_since: datetime | None = None
 
     heater_export_since: datetime | None = None
     pool_export_since: datetime | None = None
@@ -384,7 +396,7 @@ class OrchestratorState:
 class LoadAction:
     """Single deterministic actuator intention emitted by the engine."""
 
-    target: str  # "ev_mode", "ev_min_amps", "heater", "pool"
+    target: str  # "ev_mode", "ev_min_amps", "ev_pause", "heater", "pool"
     action: str  # "set", "turn_on", "turn_off"
     value: int | str | None = None
     reason: str = ""
@@ -500,3 +512,7 @@ class DispatchPlan:
     ev_wait_reason: str = ""
     wait_reasons: dict[str, str] = field(default_factory=dict)
     shadow_comparison: dict[str, object] = field(default_factory=dict)
+    ev_paused: bool = False
+    ev_pause_owned: bool = False
+    ev_pause_confirmed: bool = False
+    ev_pause_switch_configured: bool = False

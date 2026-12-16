@@ -11,10 +11,12 @@ Este documento recoge las garantías de lectura/escritura, la comparación en so
   - `house_soc_floor` (por defecto **20 %**): mínimo de batería para aprovechar su potencia de carga como excedente común.
   - `ev_battery_soc_floor` (por defecto **10 %**): mínimo de reserva de batería para el VE en la **misma escala configurada** en la entidad de SoC. Nunca se realizan conversiones implícitas entre SOC útil y SOC de batería.
   - Con reserva baja (`<= ev_battery_soc_floor`), se bloquean el apoyo de red y los desvíos de carga de batería, y cualquier descarga de batería (inmediata por encima del umbral de descarga o sostenida por debajo) fuerza el paso a `FV Exclusivo` sin esperar el tiempo mínimo de marcha; solo se permite carga solar neta sostenida sin descarga de batería.
+  - **Pausa real de sesión del VE (`ev_pause_switch_entity`, opcional, `on` = pausado):** en V2C Trydan el Modo 3 (`FV Exclusivo`) no detiene la carga por sí solo. Cuando se configura un interruptor opcional de pausa de sesión (p. ej. `switch.trydan_pausar_sesion`, sin entidad fija en código), al llegar a `<= ev_battery_soc_floor` en `auto_solar` o `auto_ev_modulated` se activa la pausa real si el VE sigue cargando y la batería descarga de forma sostenida o importante (incluso en `FV Exclusivo`), o si ya está en mínimo modulado y hay déficit; nunca se apaga con solar suficiente estable.
+  - **Reanudación y confirmación por lectura:** solo se reanudan (`turn_off`) pausas propias (`ev_pause_owned`) tras cumplir `ev_min_stop_seconds` (180 s), lecturas locales/batería/VE frescas, cero descarga de batería y margen solar neto estable (`step_up_hold_seconds`), respetando límites ICP. Nunca levanta pausas manuales ni pausas de otra sesión: al desconectar el coche (en cualquier modo) o tras un cambio manual del interruptor de pausa, el motor olvida toda propiedad, confirmación y temporizadores previos; mientras el mismo vehículo siga conectado y pausado, conserva la propiedad ante cambios de modo o modo sombra (donde los efectos quedan aislados en simulación). Confirma parada y reanudación por lectura y emite alerta si el VE no se detiene (`ev_pause_not_stopped`), si no reanuda (`ev_resume_failed`) o si falta actuador (`ev_pause_actuator_missing`).
   - Si faltan lecturas fiables (valor `unavailable`/`unknown` o marca temporal superior a `stale_timeout_seconds`), se bloquean los incrementos dependientes de esas lecturas (`battery_telemetry_unreliable` / `ev_telemetry_stale`).
 - **Ausencia de escritura verificada:**
   - El inversor conserva siempre el control físico del límite de descarga para toda la casa.
-  - El motor puro (`engine.py`) únicamente emite acciones sobre cuatro objetivos: `ev_mode`, `ev_min_amps`, `heater` y `pool`.
+  - El motor puro (`engine.py`) únicamente emite acciones sobre cinco objetivos: `ev_mode`, `ev_min_amps`, `ev_pause`, `heater` y `pool`.
   - El coordinador (`coordinator.py`) aplica además la lista de bloqueo inmutable `FORBIDDEN_ENTITY_PATTERNS` (`SecurityDenylistViolation`), que impide cualquier llamada de servicio sobre entidades de inversor, BMS, BYD, cuadro general o ICP.
 
 ## 2. Comparación de decisiones en modo sombra (sin enviar órdenes)
@@ -31,7 +33,7 @@ Este documento recoge las garantías de lectura/escritura, la comparación en so
 
 El orquestador rechaza activar el control del VE si detecta automatizaciones rivales habilitadas:
 
-1. Abre **Configuración → Integración con Home Assistant** y revisa la detección de conflictos (`detect_conflicts("ev")`), que cubre `ev_mode_entity`, `ev_current_entity`, `ev_min_current_entity` y el servicio `ev_mode_service` (p. ej. `rest_command.trydan_modo_fv`).
+1. Abre **Configuración → Integración con Home Assistant** y revisa la detección de conflictos (`detect_conflicts("ev")`), que cubre `ev_mode_entity`, `ev_current_entity`, `ev_min_current_entity`, `ev_pause_switch_entity` y el servicio `ev_mode_service` (p. ej. `rest_command.trydan_modo_fv`).
 2. Antes de cambiar `ev` a `active`, guarda el estado previo y revisa tanto el control continuo como el retorno a solo sol al apagar HA. Desactiva los dos si escriben en el Trydan, verifica el relevo de la función de apagado y comprueba que no haya otros servicios actuando sobre el cargador. Si persisten conflictos, mantén el VE en observación.
 3. Si una automatización rival se reactiva posteriormente mientras `ev` está en `active`, `detect_all_conflicts()` degrada automáticamente `ev` a `observing` y registra un evento `conflict` en la Caja Negra.
 

@@ -58,6 +58,7 @@ from .const import (
     CONF_EV_MIN_CURRENT_ENTITY,
     CONF_EV_MODE_ENTITY,
     CONF_EV_MODE_SERVICE,
+    CONF_EV_PAUSE_SWITCH_ENTITY,
     CONF_EV_POWER_ENTITY,
     CONF_EV_SOC_ENTITY,
     CONF_EV_START_AMPS,
@@ -150,6 +151,7 @@ def _entity_schema(defaults: dict[str, Any] | None = None) -> vol.Schema:
         (CONF_EV_CURRENT_ENTITY, None),
         (CONF_EV_MIN_CURRENT_ENTITY, "number"),
         (CONF_EV_MODE_ENTITY, None),
+        (CONF_EV_PAUSE_SWITCH_ENTITY, "switch"),
         (CONF_EV_SOC_ENTITY, "sensor"),
         (CONF_HEATER_SWITCH_ENTITY, "switch"),
         (CONF_HEATER_TEMP_ENTITY, "sensor"),
@@ -287,12 +289,33 @@ class SolarOrchestratorOptionsFlow(OptionsFlow):
                 cleaned[CONF_POOL_SEASON_END] = str(cleaned[CONF_POOL_SEASON_END]).strip()
                 if cleaned.get(CONF_EV_GRID_ASSIST_MAX_PRICE_EUR) in (None, 0, 0.0):
                     cleaned[CONF_EV_GRID_ASSIST_MAX_PRICE_EUR] = None
-                return self.async_create_entry(
-                    title="", data={**self.config_entry.options, **cleaned}
+                merged_options = {**self.config_entry.options, **cleaned}
+                raw_pause_entity = cleaned.get(CONF_EV_PAUSE_SWITCH_ENTITY)
+                pause_entity = (
+                    raw_pause_entity.strip()
+                    if isinstance(raw_pause_entity, str)
+                    else raw_pause_entity
                 )
+                if pause_entity:
+                    merged_options[CONF_EV_PAUSE_SWITCH_ENTITY] = pause_entity
+                elif getattr(self.config_entry, "data", {}).get(CONF_EV_PAUSE_SWITCH_ENTITY):
+                    merged_options[CONF_EV_PAUSE_SWITCH_ENTITY] = None
+                else:
+                    merged_options.pop(CONF_EV_PAUSE_SWITCH_ENTITY, None)
+                return self.async_create_entry(title="", data=merged_options)
 
         opts = self.config_entry.options
         src = user_input if user_input is not None else opts
+        if user_input is not None:
+            raw_pause = user_input.get(CONF_EV_PAUSE_SWITCH_ENTITY)
+        elif CONF_EV_PAUSE_SWITCH_ENTITY in opts:
+            raw_pause = opts.get(CONF_EV_PAUSE_SWITCH_ENTITY)
+        else:
+            raw_pause = getattr(self.config_entry, "data", {}).get(CONF_EV_PAUSE_SWITCH_ENTITY)
+        pause_switch = raw_pause.strip() if isinstance(raw_pause, str) else raw_pause
+        ev_pause_marker = vol.Optional(CONF_EV_PAUSE_SWITCH_ENTITY)
+        if pause_switch:
+            ev_pause_marker.description = {"suggested_value": pause_switch}
         schema = vol.Schema(
             {
                 vol.Required(
@@ -525,6 +548,7 @@ class SolarOrchestratorOptionsFlow(OptionsFlow):
                 ): NumberSelector(
                     NumberSelectorConfig(min=1, max=10, step=1, mode=NumberSelectorMode.BOX)
                 ),
+                ev_pause_marker: EntitySelector(EntitySelectorConfig(domain="switch")),
             }
         )
         return self.async_show_form(step_id="init", data_schema=schema, errors=errors)

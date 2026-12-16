@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Configurable optional EV session pause switch (`ev_pause_switch_entity`, `on` = paused) in Config Flow / Reconfigure, coordinator, conflict detection, and diagnostics, with zero hardcoded entity IDs.
+- True EV session pause at `<= ev_battery_soc_floor` in both `auto_solar` and `auto_ev_modulated` when the charger keeps drawing while the battery discharges (sustained or above shed threshold, including `FV Exclusivo`) or when modulated minimum (`ev_min_amps`) still sees a deficit, while preserving stable solar charging.
+- Safe resume of orchestrator-owned pauses only (`ev_pause_owned`), gated by `ev_min_stop_seconds`, fresh telemetry, zero battery discharge, ICP headroom, and sustained net solar margin; never lifts manual pauses, and forgets pause ownership, confirmation, and session timers on EV disconnect (in any mode) or manual switch change while preserving ownership across mode switches during the same connected session.
+- Readback confirmation for pause/resume and explicit alerts when the EV fails to stop (`ev_pause_not_stopped`), fails to resume (`ev_resume_failed`), or no pause switch is configured/available (`ev_pause_actuator_missing`).
+
 ## [0.6.8] - 2026-12-13
 
 ### Fixed
