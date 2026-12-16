@@ -127,6 +127,7 @@ from .const import (
     TelemetrySource,
 )
 from .engine import (
+    TRYDAN_MODE_MODULATED,
     TRYDAN_MODE_SOLAR_ONLY,
     SecurityDenylistViolation,
     evaluate,
@@ -192,6 +193,8 @@ _PAST_TIMESTAMP_STATE_FIELDS: tuple[str, ...] = (
     "ev_pause_requested_at",
     "ev_pause_resume_requested_at",
     "ev_pause_resume_since",
+    "ev_mode_requested_at",
+    "ev_deficit_since",
     "heater_export_since",
     "pool_export_since",
     "aux_shed_since",
@@ -624,6 +627,14 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
                 if dt_val is not None and cutoff <= dt_val <= now:
                     ev_start_timestamps.append(dt_val)
 
+        raw_ev_mode_req = raw.get("ev_mode_requested")
+        ev_mode_requested = (
+            raw_ev_mode_req
+            if not isinstance(raw_ev_mode_req, bool)
+            and raw_ev_mode_req in (TRYDAN_MODE_MODULATED, TRYDAN_MODE_SOLAR_ONLY)
+            else None
+        )
+
         self.runtime_state = OrchestratorState(
             started_at=now,
             heater_solar_owned=raw.get("heater_solar_owned") is True,
@@ -660,6 +671,7 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
             ev_extra_start_margin_amps=int(raw.get("ev_extra_start_margin_amps") or 0),
             ev_pause_owned=raw.get("ev_pause_owned") is True,
             ev_pause_confirmed=raw.get("ev_pause_confirmed") is True,
+            ev_mode_requested=ev_mode_requested,
             **restored_timestamps,
         )
         self._expected_ev_paused = (
@@ -815,6 +827,7 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
         payload["expected_ev_paused"] = self._expected_ev_paused
         payload["ev_pause_owned"] = self.runtime_state.ev_pause_owned
         payload["ev_pause_confirmed"] = self.runtime_state.ev_pause_confirmed
+        payload["ev_mode_requested"] = self.runtime_state.ev_mode_requested
         payload["expected_heater_on"] = self._expected_heater_on
         payload["expected_pool_on"] = self._expected_pool_on
         for load in ("heater", "pool"):
@@ -1458,12 +1471,20 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
             "ev_stopped_at",
             "last_ev_command_at",
         )
+        ev_mode_keys = ("ev_mode_requested", "ev_mode_requested_at")
         for act in plan.actions:
             if act.target == "ev_pause":
                 pending_changes["ev_pause"] = {
                     key: getattr(next_state, key) for key in ev_pause_keys
                 }
                 for key in ev_pause_keys:
+                    setattr(next_state, key, getattr(previous_state, key))
+                continue
+            if act.target == "ev_mode":
+                pending_changes["ev_mode"] = {
+                    key: getattr(next_state, key) for key in ev_mode_keys
+                }
+                for key in ev_mode_keys:
                     setattr(next_state, key, getattr(previous_state, key))
                 continue
             if act.target not in ("heater", "pool"):
@@ -1584,10 +1605,16 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
         if mode == OperatingMode.MANUAL_TOTAL:
             mins = duration_minutes or DEFAULT_MANUAL_TOTAL_MINUTES
             self.config.manual_total_until = now + timedelta(minutes=max(1, min(1440, mins)))
+            self.runtime_state.ev_mode_requested = None
+            self.runtime_state.ev_mode_requested_at = None
+            self.runtime_state.ev_deficit_since = None
             self.purge_pending_actions()
             self._record_blackbox("mode_change", f"Manual total activado ({mins} min)")
         elif mode == OperatingMode.OBSERVING:
             self.config.manual_total_until = None
+            self.runtime_state.ev_mode_requested = None
+            self.runtime_state.ev_mode_requested_at = None
+            self.runtime_state.ev_deficit_since = None
             self.purge_pending_actions()
             self._record_blackbox("mode_change", "Modo Sombra activado (cola purgada)")
         else:

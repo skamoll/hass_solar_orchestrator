@@ -15,6 +15,7 @@ from .const import (
     DEFAULT_CONTRACTED_POWER_W,
     DEFAULT_EMERGENCY_IMPORT_W,
     DEFAULT_EV_BATTERY_SOC_FLOOR,
+    DEFAULT_EV_DEFICIT_PAUSE_HOLD_SECONDS,
     DEFAULT_EV_GRID_ASSIST_BLOCK_P1,
     DEFAULT_EV_GRID_ASSIST_ENABLED,
     DEFAULT_EV_GRID_ASSIST_FALLING_W_PER_MIN,
@@ -29,6 +30,7 @@ from .const import (
     DEFAULT_EV_MIN_AMPS,
     DEFAULT_EV_MIN_RUN_SECONDS,
     DEFAULT_EV_MIN_STOP_SECONDS,
+    DEFAULT_EV_MODE_LATENCY_SECONDS,
     DEFAULT_EV_PAUSE_CONFIRM_SECONDS,
     DEFAULT_EV_START_AMPS,
     DEFAULT_EV_TARGET_SOC,
@@ -200,6 +202,8 @@ class OrchestratorConfig:
     ev_min_run_seconds: int = DEFAULT_EV_MIN_RUN_SECONDS
     ev_min_stop_seconds: int = DEFAULT_EV_MIN_STOP_SECONDS
     ev_pause_confirm_seconds: int = DEFAULT_EV_PAUSE_CONFIRM_SECONDS
+    ev_mode_latency_seconds: int = DEFAULT_EV_MODE_LATENCY_SECONDS
+    ev_deficit_pause_hold_seconds: int = DEFAULT_EV_DEFICIT_PAUSE_HOLD_SECONDS
     ev_low_reserve_confirm_count: int = DEFAULT_EV_LOW_RESERVE_CONFIRM_COUNT
 
     ev_grid_assist_enabled: bool = DEFAULT_EV_GRID_ASSIST_ENABLED
@@ -320,6 +324,9 @@ class OrchestratorState:
     ev_pause_requested_at: datetime | None = None
     ev_pause_resume_requested_at: datetime | None = None
     ev_pause_resume_since: datetime | None = None
+    ev_mode_requested: int | None = None
+    ev_mode_requested_at: datetime | None = None
+    ev_deficit_since: datetime | None = None
 
     heater_export_since: datetime | None = None
     pool_export_since: datetime | None = None

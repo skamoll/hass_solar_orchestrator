@@ -871,7 +871,7 @@ def _resolve_ev_wait(
         snapshot.ev_pause_switch_configured
         and snapshot.ev_paused
         and state.ev_pause_owned
-        and effective_mode == OperatingMode.AUTO_SOLAR
+        and effective_mode in (OperatingMode.AUTO_SOLAR, OperatingMode.AUTO_EV_MODULATED)
     ):
         if ev_low_reserve:
             return (
@@ -902,6 +902,13 @@ def _resolve_ev_wait(
         )
     if handoff_active:
         return ("handoff_waiting", "Esperando confirmación de cesión de potencia.")
+    if "ev_fv_exclusivo_deficit_holding" in reasons:
+        return (
+            "ev_deficit_confirming",
+            "Déficit solar en FV Exclusivo: filtrando nube breve antes de pausar.",
+        )
+    if "ev_mode_pending" in reasons or "force_ev_mode_pending" in reasons:
+        return ("ev_mode_pending", "Esperando confirmación de cambio de modo del Trydan.")
     if settling_rem_s > 0:
         return ("settling", f"Esperando estabilización ({settling_rem_s} s).")
     if "ev_start_holding" in reasons or "ev_step_up_holding" in reasons:
@@ -966,6 +973,11 @@ def _resolve_ev_wait(
         return (
             "insufficient_surplus",
             "Sin excedente solar suficiente: paso a FV Exclusivo.",
+        )
+    if "ev_waiting_real_power" in reasons:
+        return (
+            "waiting_ev_power",
+            "Esperando consumo real fresco del VE antes de escalar amperios.",
         )
     if snapshot.ev_min_amps_a >= config.ev_max_amps and in_modulated:
         return ("max_amps_reached", f"VE al máximo configurado ({rec_ev_amps} A).")
@@ -1285,28 +1297,58 @@ def evaluate(
         if stopped:
             state.ev_stopped_at = snapshot.now
 
+    def _pending_ev_mode() -> int | None:
+        """Return requested EV mode while waiting up to ev_mode_latency_seconds for confirmation."""
+        if state.ev_mode_requested is None or state.ev_mode_requested_at is None:
+            return None
+        elapsed = (snapshot.now - state.ev_mode_requested_at).total_seconds()
+        if 0.0 <= elapsed < config.ev_mode_latency_seconds:
+            return state.ev_mode_requested
+        return None
+
+    def _emit_ev_mode(
+        mode_val: int, reason: str, *, stopped: bool = False, started: bool = False
+    ) -> bool:
+        """Emit an EV mode command unless that exact mode is already pending confirmation."""
+        if _pending_ev_mode() == mode_val:
+            return False
+        _emit(
+            LoadAction(
+                target="ev_mode",
+                action="set",
+                value=mode_val,
+                reason=reason,
+            )
+        )
+        if stopped:
+            _mark_decrease("ev")
+        _ev_cmd_mark(started=started, stopped=stopped)
+        if _is_load_active("ev"):
+            state.ev_mode_requested = mode_val
+            state.ev_mode_requested_at = snapshot.now
+        return True
+
     def _ensure_trydan_safe(reason: str) -> None:
-        if snapshot.ev_mode and "exclusivo" not in snapshot.ev_mode.lower():
-            _emit(
-                LoadAction(
-                    target="ev_mode",
-                    action="set",
-                    value=TRYDAN_MODE_SOLAR_ONLY,
-                    reason=reason,
-                )
-            )
-            _mark_decrease("ev")
-            _ev_cmd_mark(stopped=True)
+        was_pending_safe = _pending_ev_mode() == TRYDAN_MODE_SOLAR_ONLY
         if snapshot.ev_min_amps_a != config.ev_min_amps:
-            _emit(
-                LoadAction(
-                    target="ev_min_amps",
-                    action="set",
-                    value=config.ev_min_amps,
-                    reason=reason,
-                )
+            settle_safe_ok = (
+                not was_pending_safe
+                or state.last_ev_command_at is None
+                or (snapshot.now - state.last_ev_command_at).total_seconds()
+                >= config.settle_seconds
             )
-            _mark_decrease("ev")
+            if settle_safe_ok:
+                _emit(
+                    LoadAction(
+                        target="ev_min_amps",
+                        action="set",
+                        value=config.ev_min_amps,
+                        reason=reason,
+                    )
+                )
+                _mark_decrease("ev")
+        if snapshot.ev_mode and "exclusivo" not in snapshot.ev_mode.lower():
+            _emit_ev_mode(TRYDAN_MODE_SOLAR_ONLY, reason, stopped=True)
 
     def _priority_rank(load_id: str) -> int:
         order = config.priority_order
@@ -1449,6 +1491,28 @@ def evaluate(
         )
 
     ev_actively_charging = ev_fresh and snapshot.ev_power_w > 50.0
+    ev_real_power_for_step_up = ev_actively_charging and (
+        snapshot.ev_min_amps_a <= config.ev_min_amps
+        or snapshot.ev_power_w >= (snapshot.ev_min_amps_a - 1) * voltage_v
+    )
+    raw_in_modulated = bool(snapshot.ev_mode and "minima" in snapshot.ev_mode.lower())
+    raw_in_solar_only = bool(snapshot.ev_mode and "exclusivo" in snapshot.ev_mode.lower())
+    if (
+        not snapshot.ev_connected
+        or effective_mode == OperatingMode.MANUAL_TOTAL
+        or (state.ev_mode_requested == TRYDAN_MODE_MODULATED and raw_in_modulated)
+        or (state.ev_mode_requested == TRYDAN_MODE_SOLAR_ONLY and raw_in_solar_only)
+        or (
+            state.ev_mode_requested_at is not None
+            and not (
+                0.0
+                <= (snapshot.now - state.ev_mode_requested_at).total_seconds()
+                < config.ev_mode_latency_seconds
+            )
+        )
+    ):
+        state.ev_mode_requested = None
+        state.ev_mode_requested_at = None
     ev_pause_manual = (
         snapshot.ev_pause_switch_configured
         and snapshot.ev_pause_switch_available
@@ -1467,6 +1531,7 @@ def evaluate(
         state.ev_step_up_since = None
         state.last_ev_command_at = None
         state.ev_step_down_confirm_count = 0
+        state.ev_deficit_since = None
     elif not snapshot.ev_pause_switch_configured:
         state.ev_pause_owned = False
         state.ev_pause_confirmed = False
@@ -1544,6 +1609,8 @@ def evaluate(
                         )
                         state.ev_pause_resume_requested_at = None
                         state.ev_pause_resume_since = None
+                        if _is_load_active("ev"):
+                            state.ev_stopped_at = snapshot.now
                     else:
                         reasons.append("ev_resume_confirming")
         else:
@@ -1720,9 +1787,16 @@ def evaluate(
                     )
                 )
             elif not snapshot.ev_paused:
-                _emit(LoadAction(target="ev_pause", action="turn_on", reason=reason_cmd))
-                _mark_decrease("ev")
-                _ev_cmd_mark(stopped=True)
+                pending_pause_req = (
+                    state.ev_pause_requested_at is not None
+                    and 0.0
+                    <= (snapshot.now - state.ev_pause_requested_at).total_seconds()
+                    < config.ev_pause_confirm_seconds
+                )
+                if not pending_pause_req:
+                    _emit(LoadAction(target="ev_pause", action="turn_on", reason=reason_cmd))
+                    _mark_decrease("ev")
+                    _ev_cmd_mark(stopped=True)
                 if _is_load_active("ev"):
                     state.ev_pause_owned = True
                     state.ev_pause_confirmed = False
@@ -1732,13 +1806,18 @@ def evaluate(
                     state.ev_pause_resume_since = None
         else:
             reasons.append("ev_pause_actuator_missing")
+            deficit_ctx = (
+                "con reserva baja de batería"
+                if ev_low_reserve
+                else "y persiste déficit solar"
+            )
             alerts.append(
                 AlertItem(
                     alert_id="ev_pause_actuator_missing",
                     severity="warning",
                     title="Falta interruptor de pausa VE",
                     detail=(
-                        "Modo 3 (FV Exclusivo) no detiene el VE con reserva baja de batería. "
+                        f"Modo 3 (FV Exclusivo) no detiene el VE {deficit_ctx}. "
                         "Configura un interruptor de pausa de sesión para detenerlo."
                     ),
                     target="ev",
@@ -1748,6 +1827,7 @@ def evaluate(
         _ensure_trydan_safe(reason_cmd)
         if _is_load_active("ev"):
             state.ev_step_down_confirm_count = 0
+        state.ev_deficit_since = None
         if reason_plan not in reasons:
             reasons.append(reason_plan)
 
@@ -1761,8 +1841,10 @@ def evaluate(
         state.ev_step_down_confirm_count = 0
 
     if effective_mode == OperatingMode.MANUAL_TOTAL:
+        state.ev_deficit_since = None
         reasons.append("manual_total_active_zero_commands")
     elif effective_mode == OperatingMode.PAUSED:
+        state.ev_deficit_since = None
         reasons.append("mode_paused")
         if _is_load_active("ev"):
             state.ev_pause_resume_since = None
@@ -1772,6 +1854,7 @@ def evaluate(
         _shed_solar_aux("paused")
         _ensure_trydan_safe("paused_safe_fallback")
     elif effective_mode == OperatingMode.HOUSE_PRIORITY:
+        state.ev_deficit_since = None
         reasons.append("mode_house_priority")
         if _is_load_active("ev"):
             state.ev_pause_resume_since = None
@@ -1781,6 +1864,7 @@ def evaluate(
         _shed_solar_aux("house_priority")
         _ensure_trydan_safe("house_priority_safe_fallback")
     elif degraded:
+        state.ev_deficit_since = None
         reasons.append("degraded_stale_or_missing_local_modbus")
         if _is_load_active("ev"):
             state.ev_pause_resume_since = None
@@ -1810,6 +1894,7 @@ def evaluate(
             _shed_solar_aux("safe_hold_unverified_surplus")
             reasons.append("safe_hold_shed_aux")
     elif effective_mode == OperatingMode.FORCE_EV and not comfort_priority:
+        state.ev_deficit_since = None
         reasons.append("mode_force_ev")
         _release_disallowed_solar_aux()
         ev_full = snapshot.ev_soc is not None and snapshot.ev_soc >= config.ev_target_soc
@@ -1828,7 +1913,12 @@ def evaluate(
             room_real_w = _icp_room_w(include_reserved=False)
             room_w = _icp_room_w()
             in_modulated = bool(snapshot.ev_mode and "minima" in snapshot.ev_mode.lower())
-            wants_mode = bool(snapshot.ev_mode) and not in_modulated
+            pending_mode = _pending_ev_mode()
+            wants_mode = (
+                bool(snapshot.ev_mode)
+                and not in_modulated
+                and pending_mode != TRYDAN_MODE_MODULATED
+            )
             if room_w is not None:
                 ev_target_w = config.ev_max_amps * voltage_v
                 ev_needed_delta_w = max(0.0, ev_target_w - ev_draw_w)
@@ -1859,7 +1949,6 @@ def evaluate(
                 # Even min amps do not fit under the ICP: fall back to solar-only mode.
                 rec_ev_amps = config.ev_min_amps
                 _ensure_trydan_safe("force_ev_icp_overload")
-                _ev_cmd_mark(stopped=in_modulated)
                 reasons.append("force_ev_paused_icp_overload")
             elif down_cap_a is not None and down_cap_a < snapshot.ev_min_amps_a:
                 # Step-downs are safety-relevant: immediate, no settle wait.
@@ -1907,7 +1996,11 @@ def evaluate(
                     reasons.append("ev_resumed_force_ev")
                 elif not stop_elapsed:
                     reasons.append("force_ev_waiting_min_stop")
-            elif not in_modulated and not stop_elapsed:
+            elif (
+                not in_modulated
+                and pending_mode != TRYDAN_MODE_MODULATED
+                and not stop_elapsed
+            ):
                 rec_ev_amps = config.ev_min_amps
                 reasons.append("force_ev_waiting_min_stop")
             else:
@@ -1919,21 +2012,24 @@ def evaluate(
                         math.floor((ev_draw_w + room_w - config.step_up_margin_w) / voltage_v),
                     )
                 )
-                wants_mode = bool(snapshot.ev_mode) and not in_modulated
-                wants_up = up_cap_a > snapshot.ev_min_amps_a
+                can_scale_up = wants_mode or (
+                    in_modulated and pending_mode is None and ev_real_power_for_step_up
+                )
+                wants_up = can_scale_up and up_cap_a > snapshot.ev_min_amps_a
                 if (wants_mode or wants_up) and tick["decreased"]:
                     reasons.append("force_ev_deferred_after_shed")
                 else:
                     if wants_mode:
-                        _emit(
-                            LoadAction(
-                                target="ev_mode",
-                                action="set",
-                                value=TRYDAN_MODE_MODULATED,
-                                reason="force_ev",
-                            )
-                        )
-                        _ev_cmd_mark()
+                        _emit_ev_mode(TRYDAN_MODE_MODULATED, "force_ev")
+                    elif pending_mode == TRYDAN_MODE_MODULATED and not in_modulated:
+                        reasons.append("force_ev_mode_pending")
+                    elif (
+                        in_modulated
+                        and pending_mode is None
+                        and up_cap_a > snapshot.ev_min_amps_a
+                        and not ev_real_power_for_step_up
+                    ):
+                        reasons.append("ev_waiting_real_power")
                     if wants_up and (settling_rem_s > 0 or not settle_ok):
                         reasons.append("force_ev_step_up_settling")
                     elif wants_up:
@@ -2019,27 +2115,32 @@ def evaluate(
             nonlocal ev_increase_kind
             if ev_ext_paused:
                 reasons.append("ev_external_override_paused")
+                state.ev_deficit_since = None
                 if _is_load_active("ev"):
                     state.ev_step_down_confirm_count = 0
                     state.ev_pause_resume_since = None
                 return
             if ev_pause_manual:
                 reasons.append("ev_manual_paused")
+                state.ev_deficit_since = None
                 if _is_load_active("ev"):
                     state.ev_step_down_confirm_count = 0
                 return
             if not ev_wants_solar:
+                state.ev_deficit_since = None
                 if _is_load_active("ev"):
                     state.ev_step_down_confirm_count = 0
                     state.ev_pause_resume_since = None
                 return
             if not snapshot.ev_pause_switch_available and state.ev_pause_owned:
                 reasons.append("ev_pause_switch_unavailable")
+                state.ev_deficit_since = None
                 if _is_load_active("ev"):
                     state.ev_step_down_confirm_count = 0
                     state.ev_pause_resume_since = None
                 return
             if snapshot.ev_pause_switch_configured and snapshot.ev_paused and state.ev_pause_owned:
+                state.ev_deficit_since = None
                 if _is_load_active("ev"):
                     state.ev_step_down_confirm_count = 0
                 if not state.ev_pause_confirmed:
@@ -2081,6 +2182,14 @@ def evaluate(
                 else:
                     ev_increase_kind = "resume"
                 return
+            if state.ev_pause_owned and state.ev_pause_requested_at is not None:
+                state.ev_deficit_since = None
+                if (
+                    "ev_pause_confirming" not in reasons
+                    and "ev_pause_failed_to_stop" not in reasons
+                ):
+                    reasons.append("ev_pause_confirming")
+                return
 
             # Not paused by switch: guard against sustained/important battery drain in Mode 3.
             low_reserve_fv_discharging = (
@@ -2090,6 +2199,7 @@ def evaluate(
                 and bat_discharge_w > 0.0
             )
             if low_reserve_fv_discharging:
+                state.ev_deficit_since = None
                 if _is_load_active("ev"):
                     state.ev_step_down_confirm_count += 1
                 important_discharge = bat_discharge_w > config.battery_discharge_shed_w
@@ -2098,26 +2208,51 @@ def evaluate(
                     and state.ev_step_down_confirm_count >= config.ev_low_reserve_confirm_count
                 )
                 if important_discharge or sustained_discharge:
-                    if state.ev_pause_requested_at is not None and not settle_ok:
-                        reasons.append("ev_low_reserve_battery_discharge")
-                    else:
-                        _request_ev_true_pause(
-                            "low_reserve_battery_discharge",
-                            "ev_low_reserve_battery_discharge",
-                        )
+                    _request_ev_true_pause(
+                        "low_reserve_battery_discharge",
+                        "ev_low_reserve_battery_discharge",
+                    )
                 else:
                     reasons.append("ev_low_reserve_discharge_confirming")
                 return
 
             if _is_load_active("ev"):
                 state.ev_step_down_confirm_count = 0
+
+            fv_deficit = (
+                bat_discharge_w > config.battery_discharge_shed_w
+                or grid_import_w > config.import_shed_threshold_w
+                or effective_import_w > config.import_shed_threshold_w
+                or icp_low
+            )
+            if is_modulated_mode and ev_actively_charging and fv_deficit:
+                if icp_low:
+                    state.ev_deficit_since = None
+                    _request_ev_true_pause(
+                        "icp_overload_ev_charging", "ev_fv_exclusivo_deficit"
+                    )
+                elif state.ev_deficit_since is None:
+                    state.ev_deficit_since = snapshot.now
+                    reasons.append("ev_fv_exclusivo_deficit_holding")
+                elif (
+                    snapshot.now - state.ev_deficit_since
+                ).total_seconds() < config.ev_deficit_pause_hold_seconds:
+                    reasons.append("ev_fv_exclusivo_deficit_holding")
+                else:
+                    state.ev_deficit_since = None
+                    _request_ev_true_pause(
+                        "ev_fv_exclusivo_deficit", "ev_fv_exclusivo_deficit"
+                    )
+                return
+            state.ev_deficit_since = None
+
             if allow_start:
                 stop_elapsed = (
                     state.ev_stopped_at is None
                     or (snapshot.now - state.ev_stopped_at).total_seconds()
                     >= config.ev_min_stop_seconds
                 )
-                if stop_elapsed and state.ev_pause_requested_at is None:
+                if stop_elapsed and state.ev_pause_requested_at is None and not fv_deficit:
                     ev_increase_kind = "start"
 
         if comfort_priority:
@@ -2133,12 +2268,16 @@ def evaluate(
             reasons.append("trydan_local_fv_exclusivo")
             _evaluate_fv_exclusivo_pause_or_resume(allow_start=False)
         elif is_modulated_mode:
+            pending_mode = _pending_ev_mode()
+            effective_in_modulated = in_modulated or (
+                pending_mode == TRYDAN_MODE_MODULATED and ev_actively_charging
+            )
             low_reserve_discharging = (
                 not ev_ext_paused
                 and not ev_pause_manual
                 and ev_wants_solar
                 and ev_fresh
-                and in_modulated
+                and effective_in_modulated
                 and ev_low_reserve
                 and bat_power_reliable
                 and bat_discharge_w > 0.0
@@ -2148,15 +2287,17 @@ def evaluate(
                 and not ev_pause_manual
                 and ev_wants_solar
                 and ev_fresh
-                and in_modulated
+                and effective_in_modulated
                 and ev_low_reserve
                 and snapshot.ev_min_amps_a <= config.ev_min_amps
                 and effective_import_w > config.battery_discharge_shed_w
             )
-            if in_modulated and (low_reserve_discharging or low_reserve_min_mod_deficit):
+            if effective_in_modulated and (
+                low_reserve_discharging or low_reserve_min_mod_deficit
+            ):
                 if _is_load_active("ev"):
                     state.ev_step_down_confirm_count += 1
-            elif in_modulated and _is_load_active("ev"):
+            elif effective_in_modulated and _is_load_active("ev"):
                 state.ev_step_down_confirm_count = 0
             sustained_low_reserve_discharge = (
                 low_reserve_discharging
@@ -2197,24 +2338,17 @@ def evaluate(
                         _request_ev_true_pause(reason_cmd, reason_plan)
                         return
                     rec_ev_amps = config.ev_min_amps
-                    _emit(
-                        LoadAction(
-                            target="ev_min_amps",
-                            action="set",
-                            value=config.ev_min_amps,
-                            reason=reason_cmd,
+                    if snapshot.ev_min_amps_a != config.ev_min_amps:
+                        _emit(
+                            LoadAction(
+                                target="ev_min_amps",
+                                action="set",
+                                value=config.ev_min_amps,
+                                reason=reason_cmd,
+                            )
                         )
-                    )
-                    _emit(
-                        LoadAction(
-                            target="ev_mode",
-                            action="set",
-                            value=TRYDAN_MODE_SOLAR_ONLY,
-                            reason=reason_cmd,
-                        )
-                    )
-                    _mark_decrease("ev")
-                    _ev_cmd_mark(stopped=True)
+                        _mark_decrease("ev")
+                    _emit_ev_mode(TRYDAN_MODE_SOLAR_ONLY, reason_cmd, stopped=True)
                     if _is_load_active("ev"):
                         state.ev_step_down_confirm_count = 0
                     reasons.append(reason_plan)
@@ -2247,39 +2381,121 @@ def evaluate(
                     reasons.append(f"ev_safety_step_down:{next_a}A")
 
             if ev_ext_paused:
+                state.ev_deficit_since = None
                 reasons.append("ev_external_override_paused")
                 if _is_load_active("ev"):
                     state.ev_pause_resume_since = None
             elif ev_pause_manual:
+                state.ev_deficit_since = None
                 reasons.append("ev_manual_paused")
-                if in_modulated:
+                if in_modulated or pending_mode == TRYDAN_MODE_MODULATED:
                     _ensure_trydan_safe("ev_manual_paused")
             elif not ev_wants_solar:
+                state.ev_deficit_since = None
                 reasons.append("ev_not_connected_or_full")
                 if _is_load_active("ev"):
                     state.ev_pause_resume_since = None
                 _ensure_trydan_safe("ev_idle_or_full")
             elif not ev_fresh:
+                state.ev_deficit_since = None
                 if _is_load_active("ev"):
                     state.ev_pause_resume_since = None
+                in_mod_for_stale = (
+                    in_modulated and pending_mode != TRYDAN_MODE_SOLAR_ONLY
+                ) or (pending_mode == TRYDAN_MODE_MODULATED and snapshot.ev_charging)
                 if (
                     grid_import_w > config.import_shed_threshold_w
                     or bat_discharge_w > config.battery_discharge_shed_w
                     or icp_low
-                ) and in_modulated:
+                ) and in_mod_for_stale:
                     _ev_safety_import_reduce(effective_import_w)
                 else:
-                    _handle_stale_ev_fallback(in_modulated)
+                    _handle_stale_ev_fallback(in_mod_for_stale)
             elif (
                 snapshot.ev_pause_switch_configured and snapshot.ev_paused and state.ev_pause_owned
             ):
+                state.ev_deficit_since = None
                 if in_modulated:
                     _ensure_trydan_safe("ev_paused_mode_3")
                 _evaluate_fv_exclusivo_pause_or_resume(allow_start=False)
-            elif not in_modulated:
+            elif pending_mode == TRYDAN_MODE_SOLAR_ONLY:
+                state.ev_deficit_since = None
+                if ev_low_reserve and (
+                    ev_actively_charging or low_reserve_discharging or low_reserve_min_mod_deficit
+                ):
+                    if (
+                        bat_discharge_w > config.battery_discharge_shed_w
+                        or sustained_low_reserve_discharge
+                        or immediate_low_reserve_min_mod_deficit
+                        or sustained_low_reserve_deficit
+                    ):
+                        _request_ev_true_pause(
+                            "low_reserve_battery_discharge",
+                            "ev_low_reserve_battery_discharge",
+                        )
+                    else:
+                        reasons.append("ev_low_reserve_discharge_confirming")
+                elif icp_low and ev_actively_charging and snapshot.ev_pause_switch_configured:
+                    _request_ev_true_pause(
+                        "icp_overload_ev_charging", "ev_fv_exclusivo_deficit"
+                    )
+                else:
+                    reasons.append("ev_mode_pending")
+            elif not in_modulated and pending_mode != TRYDAN_MODE_MODULATED:
                 _evaluate_fv_exclusivo_pause_or_resume(allow_start=True)
-            elif emergency_import:
-                if config.ev_grid_assist_enabled:
+            elif pending_mode == TRYDAN_MODE_MODULATED and not ev_actively_charging:
+                state.ev_deficit_since = None
+                if (
+                    emergency_import
+                    or grid_import_w > config.import_shed_threshold_w
+                    or bat_discharge_w > config.battery_discharge_shed_w
+                    or effective_import_w > config.import_shed_threshold_w
+                    or (ev_low_reserve and bat_discharge_w > 0.0)
+                    or icp_low
+                ):
+                    _ev_pause_to_mode_3(
+                        "safety_abort_pending_start", "ev_safety_paused_to_mode_3"
+                    )
+                else:
+                    reasons.append("ev_mode_pending")
+            else:
+                state.ev_deficit_since = None
+                if emergency_import:
+                    if config.ev_grid_assist_enabled:
+                        assist_block = _ev_grid_assist_block_reason(
+                            snapshot,
+                            config,
+                            state,
+                            degraded=degraded,
+                            ev_fresh=ev_fresh,
+                            bat_discharge_w=bat_discharge_w,
+                            ev_low_reserve=ev_low_reserve,
+                            battery_reliable=battery_reliable,
+                        )
+                        if assist_block is not None:
+                            ev_grid_assist_status = f"blocked:{assist_block}"
+                            reasons.append(f"ev_grid_assist_blocked:{assist_block}")
+                    if ev_low_reserve and bat_discharge_w > 0.0:
+                        reasons.append("ev_low_reserve_battery_discharge")
+                    _ev_safety_import_reduce(effective_import_w)
+                elif config.ev_grid_assist_enabled:
+                    p_min_w = config.ev_min_amps * voltage_v
+                    keep_threshold_w = p_min_w * (1.0 - config.ev_grid_assist_max_fraction)
+                    ewma_w = (
+                        state.ev_surplus_ewma_w
+                        if state.ev_surplus_ewma_w is not None
+                        else ev_avail_surplus_w
+                    )
+                    if ewma_w < keep_threshold_w:
+                        if state.ev_grid_assist_low_since is None:
+                            state.ev_grid_assist_low_since = snapshot.now
+                    else:
+                        state.ev_grid_assist_low_since = None
+                    low_avg_expired = (
+                        state.ev_grid_assist_low_since is not None
+                        and (snapshot.now - state.ev_grid_assist_low_since).total_seconds()
+                        >= config.ev_grid_assist_stop_after_seconds
+                    )
                     assist_block = _ev_grid_assist_block_reason(
                         snapshot,
                         config,
@@ -2290,78 +2506,67 @@ def evaluate(
                         ev_low_reserve=ev_low_reserve,
                         battery_reliable=battery_reliable,
                     )
+                    max_assist_w = p_min_w * config.ev_grid_assist_max_fraction
+                    assist_import_limit_w = max(
+                        config.import_shed_threshold_w,
+                        max_assist_w + EV_GRID_ASSIST_NOISE_TOLERANCE_W,
+                    )
+
                     if assist_block is not None:
                         ev_grid_assist_status = f"blocked:{assist_block}"
-                        reasons.append(f"ev_grid_assist_blocked:{assist_block}")
-                if ev_low_reserve and bat_discharge_w > 0.0:
-                    reasons.append("ev_low_reserve_battery_discharge")
-                _ev_safety_import_reduce(effective_import_w)
-            elif config.ev_grid_assist_enabled:
-                p_min_w = config.ev_min_amps * voltage_v
-                keep_threshold_w = p_min_w * (1.0 - config.ev_grid_assist_max_fraction)
-                ewma_w = (
-                    state.ev_surplus_ewma_w
-                    if state.ev_surplus_ewma_w is not None
-                    else ev_avail_surplus_w
-                )
-                if ewma_w < keep_threshold_w:
-                    if state.ev_grid_assist_low_since is None:
-                        state.ev_grid_assist_low_since = snapshot.now
-                else:
-                    state.ev_grid_assist_low_since = None
-                low_avg_expired = (
-                    state.ev_grid_assist_low_since is not None
-                    and (snapshot.now - state.ev_grid_assist_low_since).total_seconds()
-                    >= config.ev_grid_assist_stop_after_seconds
-                )
-                assist_block = _ev_grid_assist_block_reason(
-                    snapshot,
-                    config,
-                    state,
-                    degraded=degraded,
-                    ev_fresh=ev_fresh,
-                    bat_discharge_w=bat_discharge_w,
-                    ev_low_reserve=ev_low_reserve,
-                    battery_reliable=battery_reliable,
-                )
-                max_assist_w = p_min_w * config.ev_grid_assist_max_fraction
-                assist_import_limit_w = max(
-                    config.import_shed_threshold_w,
-                    max_assist_w + EV_GRID_ASSIST_NOISE_TOLERANCE_W,
-                )
-
-                if assist_block is not None:
-                    ev_grid_assist_status = f"blocked:{assist_block}"
-                    if (
-                        grid_import_w > config.import_shed_threshold_w
-                        or bat_discharge_w > config.battery_discharge_shed_w
-                        or (ev_low_reserve and bat_discharge_w > 0.0)
-                    ):
-                        reasons.append(f"ev_grid_assist_blocked:{assist_block}")
-                        if ev_low_reserve and bat_discharge_w > 0.0:
-                            reasons.append("ev_low_reserve_battery_discharge")
-                        _ev_safety_import_reduce(effective_import_w)
-                    else:
-                        ev_increase_kind = "step_up"
-                elif low_avg_expired:
-                    ev_grid_assist_status = "stopped_low_avg"
-                    if settle_ok:
-                        _ev_pause_to_mode_3(
-                            "ev_grid_assist_stop_low_avg", "ev_grid_assist_stop_low_avg"
+                        if (
+                            grid_import_w > config.import_shed_threshold_w
+                            or bat_discharge_w > config.battery_discharge_shed_w
+                            or (ev_low_reserve and bat_discharge_w > 0.0)
+                        ):
+                            reasons.append(f"ev_grid_assist_blocked:{assist_block}")
+                            if ev_low_reserve and bat_discharge_w > 0.0:
+                                reasons.append("ev_low_reserve_battery_discharge")
+                            _ev_safety_import_reduce(effective_import_w)
+                        else:
+                            ev_increase_kind = "step_up"
+                    elif low_avg_expired:
+                        ev_grid_assist_status = "stopped_low_avg"
+                        if settle_ok:
+                            _ev_pause_to_mode_3(
+                                "ev_grid_assist_stop_low_avg", "ev_grid_assist_stop_low_avg"
+                            )
+                        else:
+                            reasons.append("ev_waiting_settle_before_drop")
+                    elif effective_import_w > assist_import_limit_w:
+                        reclaimable_to_min_w = max(
+                            0.0, (snapshot.ev_min_amps_a - config.ev_min_amps) * voltage_v
                         )
-                    else:
-                        reasons.append("ev_waiting_settle_before_drop")
-                elif effective_import_w > assist_import_limit_w:
-                    reclaimable_to_min_w = max(
-                        0.0, (snapshot.ev_min_amps_a - config.ev_min_amps) * voltage_v
-                    )
-                    if (
+                        if (
+                            snapshot.ev_min_amps_a > config.ev_min_amps
+                            and ewma_w >= keep_threshold_w
+                            and (effective_import_w - reclaimable_to_min_w) <= assist_import_limit_w
+                        ):
+                            if settle_ok:
+                                drop_a = max(1, math.ceil(effective_import_w / voltage_v))
+                                next_a = max(config.ev_min_amps, snapshot.ev_min_amps_a - drop_a)
+                                rec_ev_amps = next_a
+                                _emit(
+                                    LoadAction(
+                                        target="ev_min_amps",
+                                        action="set",
+                                        value=next_a,
+                                        reason="safety_import_reduction",
+                                    )
+                                )
+                                _mark_decrease("ev")
+                                _ev_cmd_mark()
+                                reasons.append(f"ev_safety_step_down:{next_a}A")
+                            else:
+                                reasons.append("ev_waiting_settle_before_drop")
+                        else:
+                            _ev_safety_import_reduce(effective_import_w)
+                    elif (
                         snapshot.ev_min_amps_a > config.ev_min_amps
-                        and ewma_w >= keep_threshold_w
-                        and (effective_import_w - reclaimable_to_min_w) <= assist_import_limit_w
+                        and grid_import_w > config.import_shed_threshold_w
                     ):
                         if settle_ok:
-                            drop_a = max(1, math.ceil(effective_import_w / voltage_v))
+                            drop_a = max(1, math.ceil(grid_import_w / voltage_v))
                             next_a = max(config.ev_min_amps, snapshot.ev_min_amps_a - drop_a)
                             rec_ev_amps = next_a
                             _emit(
@@ -2378,50 +2583,44 @@ def evaluate(
                         else:
                             reasons.append("ev_waiting_settle_before_drop")
                     else:
-                        _ev_safety_import_reduce(effective_import_w)
+                        if grid_import_w > 0.0 and snapshot.ev_charging:
+                            ev_grid_assist_w = round(min(snapshot.ev_power_w, grid_import_w), 1)
+                        if ev_grid_assist_w > 0.0 or ewma_w < p_min_w:
+                            ev_grid_assist_status = "active"
+                            reasons.append(f"ev_grid_assist:{round(ev_grid_assist_w)}W")
+                        else:
+                            ev_grid_assist_status = "standby"
+                        if grid_import_w <= config.import_shed_threshold_w:
+                            ev_increase_kind = "step_up"
                 elif (
-                    snapshot.ev_min_amps_a > config.ev_min_amps
-                    and grid_import_w > config.import_shed_threshold_w
+                    grid_import_w > config.import_shed_threshold_w
+                    or bat_discharge_w > config.battery_discharge_shed_w
+                    or (ev_low_reserve and bat_discharge_w > 0.0)
+                    or icp_low
                 ):
-                    if settle_ok:
-                        drop_a = max(1, math.ceil(grid_import_w / voltage_v))
-                        next_a = max(config.ev_min_amps, snapshot.ev_min_amps_a - drop_a)
-                        rec_ev_amps = next_a
-                        _emit(
-                            LoadAction(
-                                target="ev_min_amps",
-                                action="set",
-                                value=next_a,
-                                reason="safety_import_reduction",
-                            )
-                        )
-                        _mark_decrease("ev")
-                        _ev_cmd_mark()
-                        reasons.append(f"ev_safety_step_down:{next_a}A")
-                    else:
-                        reasons.append("ev_waiting_settle_before_drop")
+                    reasons.append("ev_grid_assist_blocked:disabled")
+                    if ev_low_reserve and bat_discharge_w > 0.0:
+                        reasons.append("ev_low_reserve_battery_discharge")
+                    _ev_safety_import_reduce(effective_import_w)
+                elif (
+                    ev_fresh
+                    and not ev_actively_charging
+                    and pending_mode is None
+                    and ev_budget_w < config.ev_min_amps * voltage_v
+                ):
+                    _ev_pause_to_mode_3(
+                        "ev_no_power_insufficient_surplus", "ev_safety_paused_to_mode_3"
+                    )
                 else:
-                    if grid_import_w > 0.0 and snapshot.ev_charging:
-                        ev_grid_assist_w = round(min(snapshot.ev_power_w, grid_import_w), 1)
-                    if ev_grid_assist_w > 0.0 or ewma_w < p_min_w:
-                        ev_grid_assist_status = "active"
-                        reasons.append(f"ev_grid_assist:{round(ev_grid_assist_w)}W")
-                    else:
-                        ev_grid_assist_status = "standby"
-                    if grid_import_w <= config.import_shed_threshold_w:
-                        ev_increase_kind = "step_up"
-            elif (
-                grid_import_w > config.import_shed_threshold_w
-                or bat_discharge_w > config.battery_discharge_shed_w
-                or (ev_low_reserve and bat_discharge_w > 0.0)
-                or icp_low
-            ):
-                reasons.append("ev_grid_assist_blocked:disabled")
-                if ev_low_reserve and bat_discharge_w > 0.0:
-                    reasons.append("ev_low_reserve_battery_discharge")
-                _ev_safety_import_reduce(effective_import_w)
-            else:
-                ev_increase_kind = "step_up"
+                    ev_increase_kind = "step_up"
+
+                if ev_increase_kind == "step_up":
+                    if pending_mode is not None:
+                        ev_increase_kind = None
+                        reasons.append("ev_mode_pending")
+                    elif not ev_real_power_for_step_up:
+                        ev_increase_kind = None
+                        reasons.append("ev_waiting_real_power")
 
         # Heater decreases (1054 W real + shower veto M02 + extra shower M03)
         if not (snapshot.heater_on and state.heater_solar_owned):
@@ -2610,6 +2809,7 @@ def evaluate(
             if not (
                 is_modulated_mode
                 and in_modulated
+                and _pending_ev_mode() is None
                 and snapshot.ev_charging
                 and settle_ok
                 and not ev_ext_paused
@@ -2824,15 +3024,7 @@ def evaluate(
                     ),
                     nominal_delta_w=delta_w,
                 )
-                _emit(
-                    LoadAction(
-                        target="ev_mode",
-                        action="set",
-                        value=TRYDAN_MODE_MODULATED,
-                        reason="ev_start_surplus",
-                    )
-                )
-                _ev_cmd_mark(started=True)
+                _emit_ev_mode(TRYDAN_MODE_MODULATED, "ev_start_surplus", started=True)
                 reasons.append(f"ev_started:{amps}A")
             else:
                 _emit(
