@@ -150,6 +150,7 @@
       "ev_solar_fraction_today": { "name": "Fracción solar carga VE hoy" },
       "pool_minutes_today": { "name": "Tiempo depuradora hoy" },
       "telemetry_source": { "name": "Fuente de telemetría" },
+      "sungrow_protection": { "name": "Estado protección Sungrow" },
       "ev_wait_reason": { "name": "Motivo de espera VE" },
       "traffic_light": { "name": "Semáforo global" },
       "icp_headroom": { "name": "Margen ICP disponible" },
@@ -161,7 +162,8 @@
     "binary_sensor": {
       "degraded": { "name": "Telemetría degradada" },
       "heater_solar_owned": { "name": "Termo controlado por solar" },
-      "pool_solar_owned": { "name": "Depuradora controlada por solar" }
+      "pool_solar_owned": { "name": "Depuradora controlada por solar" },
+      "sungrow_emergency": { "name": "Emergencia o carga de red en batería" }
     },
     "select": {
       "operating_mode": {

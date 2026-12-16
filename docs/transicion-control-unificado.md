@@ -58,3 +58,36 @@ Si necesitas devolver el control inmediatamente durante o después de una sesió
 - [ ] Verificar potencia contratada (`contracted_power_w`, p. ej. 4000 W) y margen ICP (`icp_margin_w`).
 - [ ] Confirmar en sombra que `detect_conflicts("ev")` está limpio y que las propuestas en `shadow_comparison` coinciden con lo esperado.
 - [ ] Activar `ev` en `active` supervisando una sesión real completa (arranque sostenido, modulación, nube/bajada de margen y parada sin ciclos).
+
+## 7. Protección Sungrow SH6.0RS opt-in (Min SoC 15 % y emergencia / carga de red)
+
+Por defecto está **desactivada** (`sungrow_protection_enabled: false`). Solo debe activarse en la instalación verificada **Sungrow SH6.0RS** con el hub Modbus de Home Assistant `sungrow_sh6rs` (esclavo `1`).
+
+### Alcance y garantías de escritura
+- **Única escritura permitida:** `modbus.write_register` con `hub: sungrow_sh6rs`, `slave: 1`, `address: 13058`, `value: 150` (`15.0 %`).
+- Solo se ejecuta si `sensor.sungrow_modbus_battery_min_soc` está por debajo de `15 %`, confirmado en **3 muestras distintas** (`last_reported` fresco `<= 180 s`, rango válido `0..100 %` y `max_soc >= 15 %`), en modo activo (nunca en `observing`, `manual_total`, `degraded` ni `boot_grace`).
+- **Jamás** reduce `Min SoC` si es `>= 15 %` ni fuerza carga de batería.
+- **Lectura posterior y anti-bucle:** espera verificación posterior en `last_reported` (`<= 150 s`), aplica enfriamiento (`300 s`), límite de `3` intentos en ventana de `24 h` y bloqueo tras `3` fallos consecutivos persistidos incluso tras reiniciar HA.
+- **Separación de escalas:** `sensor.sungrow_modbus_battery_level` es el SoC útil local; `sensor.battery1_soc_de_bateria` es el SoC físico en nube (con retraso) y **nunca se mezcla** en cálculos de excedente; solo genera alerta persistente cuando baja de `12 %`.
+
+### Activación y desactivación persistente (solo administrador)
+No edites `.storage` manualmente. Usa el servicio de administrador de Home Assistant (`Developer Tools → Services`):
+
+```yaml
+service: hass_solar_orchestrator.set_sungrow_protection
+data:
+  enabled: true
+```
+
+Para desactivar y limpiar alertas activas:
+
+```yaml
+service: hass_solar_orchestrator.set_sungrow_protection
+data:
+  enabled: false
+```
+
+### Coordinación durante emergencia (`system_state = 16385`) o carga de red significativa (`>= 500 W`)
+- No contabiliza la carga de batería como excedente utilizable e inhibe cualquier arranque o subida.
+- Reduce cargas controlables preventivamente para proteger el margen ICP (p. ej. `3500 W` de `4000 W`): pausa real de sesión VE (`ev_pause`) y deslastre de cargas auxiliares **gestionadas** (`termo`, `depuradora`) con rearme seguro (`180 s` tras desaparecer la emergencia/carga de red), sin intervenir jamás sobre cargas manuales, en cuarentena, con override externo o marcadas como protegidas.
+- Si tras deslastrar las cargas gestionadas el consumo restante sigue superando el límite ICP, emite alerta crítica y notificación persistente (`battery_grid_charge_shed_insufficient`).

@@ -131,6 +131,10 @@ def _register_services(hass: HomeAssistant) -> None:
         coord = await _async_service_coordinator(hass, call)
         await coord.async_mute_ev_nag_today()
 
+    async def handle_set_sungrow_protection(call: ServiceCall) -> None:
+        coord = await _async_service_coordinator(hass, call)
+        await coord.async_set_sungrow_protection(bool(call.data["enabled"]))
+
     def register(
         name: str,
         handler: Callable[..., Any],
@@ -240,6 +244,11 @@ def _register_services(hass: HomeAssistant) -> None:
         "mute_ev_nag_today",
         handle_mute_ev_nag_today,
         schema=vol.Schema({}),
+    )
+    register(
+        "set_sungrow_protection",
+        handle_set_sungrow_protection,
+        schema=vol.Schema({vol.Required("enabled"): cv.boolean}),
     )
     hass.data[f"{DOMAIN}_services_registered"] = True
 

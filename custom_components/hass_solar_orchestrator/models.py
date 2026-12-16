@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, tzinfo
 
 from .const import (
+    DEFAULT_AUX_SAFE_REARM_SECONDS,
     DEFAULT_AUX_SHED_HOLD_SECONDS,
     DEFAULT_BATTERY_DISCHARGE_SHED_W,
     DEFAULT_BATTERY_SLACK_W,
@@ -58,6 +59,7 @@ from .const import (
     DEFAULT_STALE_TIMEOUT_SECONDS,
     DEFAULT_STEP_UP_HOLD_SECONDS,
     DEFAULT_STEP_UP_MARGIN_W,
+    DEFAULT_SUNGROW_PROTECTION_ENABLED,
     DEFAULT_TARIFF_P1_EUR,
     DEFAULT_TARIFF_P2_EUR,
     DEFAULT_TARIFF_P3_EUR,
@@ -170,6 +172,7 @@ class EnergySnapshot:
     tariff_period: str | None = None
     next_sunset: datetime | None = None
     critical_sensor_invalid: bool = False
+    sungrow_emergency: bool = False
     calendar_timezone: tzinfo | None = None
 
     @property
@@ -246,6 +249,8 @@ class OrchestratorConfig:
     import_shed_threshold_w: float = DEFAULT_IMPORT_SHED_THRESHOLD_W
     emergency_import_w: float = DEFAULT_EMERGENCY_IMPORT_W
     aux_shed_hold_seconds: int = DEFAULT_AUX_SHED_HOLD_SECONDS
+    aux_safe_rearm_seconds: int = DEFAULT_AUX_SAFE_REARM_SECONDS
+    sungrow_protection_enabled: bool = DEFAULT_SUNGROW_PROTECTION_ENABLED
     battery_slack_w: float = DEFAULT_BATTERY_SLACK_W
     battery_slack_soc_margin: float = 5.0
     battery_discharge_shed_w: float = DEFAULT_BATTERY_DISCHARGE_SHED_W
@@ -332,6 +337,7 @@ class OrchestratorState:
     pool_export_since: datetime | None = None
     aux_shed_since: datetime | None = None
     heater_shed_since: datetime | None = None
+    aux_safe_rearm_until: datetime | None = None
 
     handoff_waiting_for_off: str | None = None
     handoff_off_confirmed_at: datetime | None = None
@@ -523,3 +529,9 @@ class DispatchPlan:
     ev_pause_owned: bool = False
     ev_pause_confirmed: bool = False
     ev_pause_switch_configured: bool = False
+    sungrow_protection_enabled: bool = False
+    sungrow_protection_status: str = "disabled"
+    sungrow_emergency: bool = False
+    battery_grid_charging: bool = False
+    battery_grid_charge_w: float = 0.0
+    sungrow_diagnostics: dict[str, object] = field(default_factory=dict)

@@ -267,3 +267,19 @@ mute_ev_nag_today:
       selector:
         config_entry:
           integration: hass_solar_orchestrator
+
+set_sungrow_protection:
+  name: Set Sungrow SH6.0RS protection (opt-in)
+  description: Enable or disable persistent opt-in Min-SoC (15%) protection for a verified Sungrow SH6.0RS + sungrow_sh6rs Modbus setup.
+  fields:
+    config_entry_id:
+      name: Integration instance
+      description: Required when multiple instances are loaded.
+      selector:
+        config_entry:
+          integration: hass_solar_orchestrator
+    enabled:
+      name: Enable Sungrow protection
+      required: true
+      selector:
+        boolean:

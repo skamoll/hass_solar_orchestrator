@@ -150,6 +150,7 @@
       "ev_solar_fraction_today": { "name": "EV solar charge fraction today" },
       "pool_minutes_today": { "name": "Pool runtime today" },
       "telemetry_source": { "name": "Telemetry source" },
+      "sungrow_protection": { "name": "Sungrow protection status" },
       "ev_wait_reason": { "name": "EV wait reason" },
       "traffic_light": { "name": "Traffic light status" },
       "icp_headroom": { "name": "ICP headroom" },
@@ -161,7 +162,8 @@
     "binary_sensor": {
       "degraded": { "name": "Degraded telemetry" },
       "heater_solar_owned": { "name": "Heater solar controlled" },
-      "pool_solar_owned": { "name": "Pool solar controlled" }
+      "pool_solar_owned": { "name": "Pool solar controlled" },
+      "sungrow_emergency": { "name": "Battery emergency or grid charge" }
     },
     "select": {
       "operating_mode": {

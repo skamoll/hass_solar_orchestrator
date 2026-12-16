@@ -8,6 +8,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 
 from .const import (
+    BATTERY_GRID_CHARGE_THRESHOLD_W,
     CLOUD_POCKET_DAILY_MAX_KWH,
     CLOUD_POCKET_EPISODE_MAX_KWH,
     CLOUD_POCKET_EPISODE_MAX_SECONDS,
@@ -117,6 +118,19 @@ def _battery_readings_reliable_for_increase(
     return snapshot.battery_soc_sample_time is None or _is_battery_soc_reliable(snapshot, config)
 
 
+def _battery_grid_charge_w(snapshot: EnergySnapshot, config: OrchestratorConfig) -> float:
+    """Return battery charging power drawn concurrently with grid import (W)."""
+    if (
+        not _is_battery_power_reliable(snapshot, config)
+        or snapshot.battery_power_w is None
+        or snapshot.battery_power_w >= 0.0
+        or snapshot.grid_power_w is None
+        or snapshot.grid_power_w <= 0.0
+    ):
+        return 0.0
+    return min(-snapshot.battery_power_w, snapshot.grid_power_w)
+
+
 def compute_usable_surplus_w(snapshot: EnergySnapshot, config: OrchestratorConfig) -> float:
     """Compute usable solar surplus (W) respecting house battery SoC floor.
 
@@ -137,6 +151,12 @@ def compute_usable_surplus_w(snapshot: EnergySnapshot, config: OrchestratorConfi
     bat_w = snapshot.battery_power_w
     soc = snapshot.battery_soc
     assert bat_w is not None and soc is not None
+
+    if (
+        snapshot.sungrow_emergency
+        or _battery_grid_charge_w(snapshot, config) >= BATTERY_GRID_CHARGE_THRESHOLD_W
+    ):
+        return export_w
 
     battery_charge_reclaim_w = -bat_w if (bat_w < 0.0 and soc >= config.house_soc_floor) else 0.0
     slack_w = (
@@ -165,10 +185,15 @@ def _compute_ev_available_surplus_w(
     bat_w = (
         snapshot.battery_power_w if (snapshot.battery_power_w is not None and bat_power_ok) else 0.0
     )
+    emergency_or_grid_charge = (
+        snapshot.sungrow_emergency
+        or _battery_grid_charge_w(snapshot, config) >= BATTERY_GRID_CHARGE_THRESHOLD_W
+    )
     battery_charge_reclaim_w = (
         -bat_w
         if (
-            bat_power_ok
+            not emergency_or_grid_charge
+            and bat_power_ok
             and bat_soc_ok
             and snapshot.battery_soc is not None
             and bat_w < 0.0
@@ -1172,6 +1197,13 @@ def evaluate(
     )
     ev_budget_w = ev_avail_surplus_w - max(0.0, state.virtual_reserved_w)
     icp_headroom_w, icp_ratio_pct = _compute_icp(snapshot, config, state.virtual_reserved_w)
+    battery_grid_charge_w = round(_battery_grid_charge_w(snapshot, config), 1)
+    battery_grid_charging = battery_grid_charge_w >= BATTERY_GRID_CHARGE_THRESHOLD_W
+    battery_emergency_or_grid_charge = snapshot.sungrow_emergency or battery_grid_charging
+    if snapshot.sungrow_emergency:
+        reasons.append("sungrow_emergency")
+    if battery_grid_charging:
+        reasons.append("battery_grid_charging")
 
     handoff_active = False
     if state.handoff_waiting_for_off is not None:
@@ -1247,7 +1279,21 @@ def evaluate(
 
     # Tick-local allocation ledger: no increase may follow a decrease in the same tick, and
     # every increase consumes from one shared budget / ICP headroom.
-    tick: dict[str, float | bool] = {"decreased": False, "granted_w": 0.0}
+    tick: dict[str, float | bool] = {"decreased": False, "granted_w": 0.0, "freed_w": 0.0}
+
+    if battery_emergency_or_grid_charge and not is_global_passive:
+        state.aux_safe_rearm_until = snapshot.now + timedelta(
+            seconds=config.aux_safe_rearm_seconds
+        )
+    elif (
+        not battery_emergency_or_grid_charge
+        and state.aux_safe_rearm_until is not None
+        and snapshot.now >= state.aux_safe_rearm_until
+    ):
+        state.aux_safe_rearm_until = None
+    aux_rearm_hold_active = (
+        state.aux_safe_rearm_until is not None and snapshot.now < state.aux_safe_rearm_until
+    )
 
     def _mirrors(load_id: str) -> bool:
         """True if this load's decisions reflect reality (executed, or a global shadow sim).
@@ -1322,7 +1368,12 @@ def evaluate(
         )
         if stopped:
             _mark_decrease("ev")
-        _ev_cmd_mark(started=started, stopped=stopped)
+        pause_confirm_pending = (
+            state.ev_pause_owned
+            and not state.ev_pause_confirmed
+            and state.ev_pause_requested_at is not None
+        )
+        _ev_cmd_mark(started=started, stopped=stopped and not pause_confirm_pending)
         if _is_load_active("ev"):
             state.ev_mode_requested = mode_val
             state.ev_mode_requested_at = snapshot.now
@@ -1386,10 +1437,18 @@ def evaluate(
         nonlocal rec_heater_on, rec_pool_on
         if load_id == "heater":
             rec_heater_on = False
+            freed = _effective_heater_draw_w(snapshot, config, state)
         else:
             rec_pool_on = False
+            freed = (
+                snapshot.pool_power_w
+                if snapshot.pool_power_w is not None
+                else config.pool_nominal_w
+            )
         _emit(LoadAction(target=load_id, action="turn_off", reason=reason))
         _mark_decrease(load_id)
+        if _mirrors(load_id):
+            tick["freed_w"] = float(tick["freed_w"]) + max(0.0, freed)
         if not _is_load_active(load_id):
             return
         if load_id == "heater":
@@ -1409,23 +1468,54 @@ def evaluate(
             state.handoff_waiting_for_off = load_id
             state.handoff_off_confirmed_at = None
 
-    def _shed_solar_aux(reason: str, *, force_safety: bool = False) -> None:
+    heater_ext_paused = (
+        state.heater_external_override_until is not None
+        and snapshot.now < state.heater_external_override_until
+    )
+    pool_ext_paused = (
+        state.pool_external_override_until is not None
+        and snapshot.now < state.pool_external_override_until
+    )
+    heater_override_on = (
+        config.heater_override == "on"
+        and config.heater_override_until is not None
+        and snapshot.now < config.heater_override_until
+    )
+    pool_override_on = (
+        config.pool_override == "on"
+        and config.pool_override_until is not None
+        and snapshot.now < config.pool_override_until
+    )
+
+    def _shed_solar_aux(reason: str, *, force_safety: bool = False) -> bool:
+        shed_any = False
         if (
             pool_in_season
             and snapshot.pool_on
+            and rec_pool_on
             and state.pool_solar_owned
+            and not pool_override_on
+            and not pool_ext_paused
+            and not state.pool_quarantined
             and not _is_protected("pool")
             and (force_safety or _cycle_lock_remaining("pool") == 0)
         ):
             _aux_turn_off("pool", reason, cooldown=True, handoff=True)
+            shed_any = True
         # V3-M02: shower_veto blocks optimization turn_off, NEVER electrical safety cuts
         if (
             snapshot.heater_on
+            and rec_heater_on
             and (state.heater_solar_owned or (force_safety and state.heater_comfort_owned))
+            and not heater_override_on
+            and not heater_ext_paused
+            and not state.heater_quarantined
             and not _is_protected("heater")
             and (force_safety or (not shower_veto_active and _cycle_lock_remaining("heater") == 0))
         ):
             _aux_turn_off("heater", reason, cooldown=False, handoff=True)
+            shed_any = True
+        return shed_any
 
     def _shed_aux_for_icp_deficit(deficit_w: float, reason: str) -> None:
         """Shed solar-owned aux loads in reverse priority order until deficit_w <= 0."""
@@ -1436,7 +1526,11 @@ def evaluate(
                 can_shed = (
                     pool_in_season
                     and snapshot.pool_on
+                    and rec_pool_on
                     and state.pool_solar_owned
+                    and not pool_override_on
+                    and not pool_ext_paused
+                    and not state.pool_quarantined
                     and not _is_protected("pool")
                     and _cycle_lock_remaining("pool") == 0
                 )
@@ -1448,7 +1542,11 @@ def evaluate(
             else:
                 can_shed = (
                     snapshot.heater_on
+                    and rec_heater_on
                     and state.heater_solar_owned
+                    and not heater_override_on
+                    and not heater_ext_paused
+                    and not state.heater_quarantined
                     and not _is_protected("heater")
                     and not shower_veto_active
                     and _cycle_lock_remaining("heater") == 0
@@ -1638,7 +1736,11 @@ def evaluate(
                     )
                     if (
                         effective_mode
-                        not in (OperatingMode.AUTO_SOLAR, OperatingMode.AUTO_EV_MODULATED)
+                        not in (
+                            OperatingMode.AUTO_SOLAR,
+                            OperatingMode.AUTO_EV_MODULATED,
+                            OperatingMode.FORCE_EV,
+                        )
                         or not _is_load_active("ev")
                         or degraded
                     ):
@@ -1668,14 +1770,6 @@ def evaluate(
     ev_ext_paused = (
         state.ev_external_override_until is not None
         and snapshot.now < state.ev_external_override_until
-    )
-    heater_ext_paused = (
-        state.heater_external_override_until is not None
-        and snapshot.now < state.heater_external_override_until
-    )
-    pool_ext_paused = (
-        state.pool_external_override_until is not None
-        and snapshot.now < state.pool_external_override_until
     )
 
     def _release_disallowed_solar_aux() -> None:
@@ -1759,12 +1853,70 @@ def evaluate(
         and not _is_blocked("heater")
         and not state.heater_quarantined
         and not heater_ext_paused
+        and not battery_emergency_or_grid_charge
+        and not aux_rearm_hold_active
         and _mirrors("heater")
     )
 
     ev_grid_assist_w = 0.0
     ev_grid_assist_status = "disabled" if not config.ev_grid_assist_enabled else "standby"
     pause_requested_this_tick = False
+
+    def _shed_managed_for_battery_emergency() -> None:
+        """Preventively shed managed aux loads during emergency or battery grid charging."""
+        if not (
+            icp_low
+            or battery_grid_charging
+            or (
+                snapshot.sungrow_emergency
+                and (
+                    (snapshot.grid_power_w or 0.0) > config.import_shed_threshold_w
+                    or usable_surplus_w <= 0.0
+                )
+            )
+        ):
+            return
+        force_icp = icp_low or (icp_headroom_w is not None and icp_headroom_w < 500.0)
+        for aux_id in sorted(("pool", "heater"), key=_priority_rank, reverse=True):
+            if aux_id == "pool":
+                if (
+                    pool_in_season
+                    and snapshot.pool_on
+                    and rec_pool_on
+                    and state.pool_solar_owned
+                    and not pool_override_on
+                    and not pool_ext_paused
+                    and not state.pool_quarantined
+                    and not _is_protected("pool")
+                    and (force_icp or _cycle_lock_remaining("pool") == 0)
+                ):
+                    _aux_turn_off(
+                        "pool",
+                        "battery_emergency_or_grid_charge",
+                        cooldown=True,
+                        handoff=True,
+                    )
+                    reasons.append("pool_shed_battery_emergency")
+            elif (
+                snapshot.heater_on
+                and rec_heater_on
+                and (state.heater_solar_owned or state.heater_comfort_owned)
+                and not heater_override_on
+                and not heater_ext_paused
+                and not state.heater_quarantined
+                and not _is_protected("heater")
+                and (
+                    force_icp
+                    or (not shower_veto_active and _cycle_lock_remaining("heater") == 0)
+                )
+            ):
+                _aux_turn_off(
+                    "heater",
+                    "battery_emergency_or_grid_charge",
+                    cooldown=False,
+                    handoff=True,
+                )
+                reasons.append("heater_shed_battery_emergency")
 
     def _request_ev_true_pause(reason_cmd: str, reason_plan: str) -> None:
         nonlocal rec_ev_amps, pause_requested_this_tick
@@ -1787,10 +1939,19 @@ def evaluate(
                     )
                 )
             elif not snapshot.ev_paused:
+                last_pause_attempt_at = max(
+                    (
+                        ts
+                        for ts in (state.ev_pause_requested_at, state.ev_stopped_at)
+                        if ts is not None
+                    ),
+                    default=None,
+                )
                 pending_pause_req = (
                     state.ev_pause_requested_at is not None
+                    and last_pause_attempt_at is not None
                     and 0.0
-                    <= (snapshot.now - state.ev_pause_requested_at).total_seconds()
+                    <= (snapshot.now - last_pause_attempt_at).total_seconds()
                     < config.ev_pause_confirm_seconds
                 )
                 if not pending_pause_req:
@@ -1907,6 +2068,8 @@ def evaluate(
         elif ev_pause_manual:
             reasons.append("ev_manual_paused")
         elif snapshot.ev_connected and not _is_blocked("ev") and not state.ev_quarantined:
+            if battery_emergency_or_grid_charge:
+                _shed_managed_for_battery_emergency()
             # Setpoint follows the common ICP headroom (export is not credited): ev_max_amps
             # alone (32 A ≈ 7.1 kW) exceeds typical contracted power.
             ev_draw_w = snapshot.ev_power_w if (snapshot.ev_charging and ev_fresh) else 0.0
@@ -1914,12 +2077,29 @@ def evaluate(
             room_w = _icp_room_w()
             in_modulated = bool(snapshot.ev_mode and "minima" in snapshot.ev_mode.lower())
             pending_mode = _pending_ev_mode()
-            wants_mode = (
-                bool(snapshot.ev_mode)
-                and not in_modulated
-                and pending_mode != TRYDAN_MODE_MODULATED
-            )
-            if room_w is not None:
+            if (
+                battery_emergency_or_grid_charge
+                and not ev_ext_paused
+                and not _is_protected("ev")
+                and (
+                    icp_low
+                    or battery_grid_charging
+                    or max(0.0, snapshot.grid_power_w or 0.0) > config.import_shed_threshold_w
+                )
+                and (ev_actively_charging or in_modulated or pending_mode == TRYDAN_MODE_MODULATED)
+            ):
+                _request_ev_true_pause(
+                    "battery_emergency_or_grid_charge",
+                    "ev_paused_battery_emergency",
+                )
+                wants_mode = False
+            else:
+                wants_mode = (
+                    bool(snapshot.ev_mode)
+                    and not in_modulated
+                    and pending_mode != TRYDAN_MODE_MODULATED
+                )
+            if room_w is not None and not battery_emergency_or_grid_charge:
                 ev_target_w = config.ev_max_amps * voltage_v
                 ev_needed_delta_w = max(0.0, ev_target_w - ev_draw_w)
                 if wants_mode or snapshot.ev_min_amps_a < config.ev_max_amps:
@@ -1945,7 +2125,9 @@ def evaluate(
                 if real_icp_over and room_real_w is not None
                 else None
             )
-            if down_cap_a is not None and down_cap_a < config.ev_min_amps:
+            if pause_requested_this_tick:
+                pass
+            elif down_cap_a is not None and down_cap_a < config.ev_min_amps:
                 # Even min amps do not fit under the ICP: fall back to solar-only mode.
                 rec_ev_amps = config.ev_min_amps
                 _ensure_trydan_safe("force_ev_icp_overload")
@@ -1963,6 +2145,10 @@ def evaluate(
                 )
                 _mark_decrease("ev")
                 _ev_cmd_mark()
+                if _mirrors("ev") and ev_actively_charging:
+                    tick["freed_w"] = float(tick["freed_w"]) + max(
+                        0.0, ev_draw_w - down_cap_a * voltage_v
+                    )
                 reasons.append(f"force_ev_icp_step_down:{down_cap_a}A")
             elif not ev_fresh:
                 _handle_stale_ev_fallback(in_modulated)
@@ -1977,6 +2163,8 @@ def evaluate(
                         reasons.append("ev_pause_confirming")
                 elif (
                     not ev_ext_paused
+                    and not battery_emergency_or_grid_charge
+                    and not aux_rearm_hold_active
                     and snapshot.ev_pause_switch_available
                     and state.ev_pause_resume_requested_at is None
                     and stop_elapsed
@@ -2016,7 +2204,9 @@ def evaluate(
                     in_modulated and pending_mode is None and ev_real_power_for_step_up
                 )
                 wants_up = can_scale_up and up_cap_a > snapshot.ev_min_amps_a
-                if (wants_mode or wants_up) and tick["decreased"]:
+                if battery_emergency_or_grid_charge or aux_rearm_hold_active:
+                    reasons.append("force_ev_inhibited_battery_emergency")
+                elif (wants_mode or wants_up) and tick["decreased"]:
                     reasons.append("force_ev_deferred_after_shed")
                 else:
                     if wants_mode:
@@ -2099,14 +2289,16 @@ def evaluate(
 
         # ================= Phase 1: every decrease (safety first) =================
         _release_disallowed_solar_aux()
+        if battery_emergency_or_grid_charge:
+            _shed_managed_for_battery_emergency()
         # Real (measured, not virtual) ICP overload: cut solar-owned aux loads right away,
         # bypassing cycle locks and shower veto — the main breaker must never trip.
         if (
             snapshot.grid_power_w is not None
             and config.contracted_power_w > 0
             and snapshot.grid_power_w > config.contracted_power_w - config.icp_margin_w
+            and _shed_solar_aux("icp_overload", force_safety=True)
         ):
-            _shed_solar_aux("icp_overload", force_safety=True)
             reasons.append("icp_overload_shed_aux")
 
         ev_increase_kind: str | None = None
@@ -2179,16 +2371,43 @@ def evaluate(
                     reasons.append("ev_pause_switch_unavailable")
                     if _is_load_active("ev"):
                         state.ev_pause_resume_since = None
+                elif battery_emergency_or_grid_charge or aux_rearm_hold_active:
+                    reasons.append("ev_resume_blocked_battery_emergency")
+                    if _is_load_active("ev"):
+                        state.ev_pause_resume_since = None
                 else:
                     ev_increase_kind = "resume"
                 return
-            if state.ev_pause_owned and state.ev_pause_requested_at is not None:
+            if (
+                state.ev_pause_owned
+                and state.ev_pause_requested_at is not None
+                and 0.0
+                <= (snapshot.now - state.ev_pause_requested_at).total_seconds()
+                < config.ev_pause_confirm_seconds
+            ):
                 state.ev_deficit_since = None
                 if (
                     "ev_pause_confirming" not in reasons
                     and "ev_pause_failed_to_stop" not in reasons
                 ):
                     reasons.append("ev_pause_confirming")
+                return
+
+            if (
+                battery_emergency_or_grid_charge
+                and ev_actively_charging
+                and not _is_protected("ev")
+                and (
+                    icp_low
+                    or battery_grid_charging
+                    or grid_import_w > config.import_shed_threshold_w
+                )
+            ):
+                state.ev_deficit_since = None
+                _request_ev_true_pause(
+                    "battery_emergency_or_grid_charge",
+                    "ev_paused_battery_emergency",
+                )
                 return
 
             # Not paused by switch: guard against sustained/important battery drain in Mode 3.
@@ -2207,7 +2426,7 @@ def evaluate(
                     _is_load_active("ev")
                     and state.ev_step_down_confirm_count >= config.ev_low_reserve_confirm_count
                 )
-                if important_discharge or sustained_discharge:
+                if important_discharge or sustained_discharge or state.ev_pause_owned:
                     _request_ev_true_pause(
                         "low_reserve_battery_discharge",
                         "ev_low_reserve_battery_discharge",
@@ -2246,7 +2465,7 @@ def evaluate(
                 return
             state.ev_deficit_since = None
 
-            if allow_start:
+            if allow_start and not battery_emergency_or_grid_charge and not aux_rearm_hold_active:
                 stop_elapsed = (
                     state.ev_stopped_at is None
                     or (snapshot.now - state.ev_stopped_at).total_seconds()
@@ -2378,6 +2597,10 @@ def evaluate(
                     )
                     _mark_decrease("ev")
                     _ev_cmd_mark()
+                    if _mirrors("ev") and ev_actively_charging:
+                        tick["freed_w"] = float(tick["freed_w"]) + max(
+                            0.0, (snapshot.ev_min_amps_a - next_a) * voltage_v
+                        )
                     reasons.append(f"ev_safety_step_down:{next_a}A")
 
             if ev_ext_paused:
@@ -2420,7 +2643,22 @@ def evaluate(
                 _evaluate_fv_exclusivo_pause_or_resume(allow_start=False)
             elif pending_mode == TRYDAN_MODE_SOLAR_ONLY:
                 state.ev_deficit_since = None
-                if ev_low_reserve and (
+                if (
+                    (icp_low or battery_emergency_or_grid_charge)
+                    and ev_actively_charging
+                    and snapshot.ev_pause_switch_configured
+                    and not _is_protected("ev")
+                ):
+                    if battery_emergency_or_grid_charge:
+                        _request_ev_true_pause(
+                            "battery_emergency_or_grid_charge",
+                            "ev_paused_battery_emergency",
+                        )
+                    else:
+                        _request_ev_true_pause(
+                            "icp_overload_ev_charging", "ev_fv_exclusivo_deficit"
+                        )
+                elif ev_low_reserve and (
                     ev_actively_charging or low_reserve_discharging or low_reserve_min_mod_deficit
                 ):
                     if (
@@ -2435,12 +2673,23 @@ def evaluate(
                         )
                     else:
                         reasons.append("ev_low_reserve_discharge_confirming")
-                elif icp_low and ev_actively_charging and snapshot.ev_pause_switch_configured:
-                    _request_ev_true_pause(
-                        "icp_overload_ev_charging", "ev_fv_exclusivo_deficit"
-                    )
                 else:
                     reasons.append("ev_mode_pending")
+            elif (
+                battery_emergency_or_grid_charge
+                and not _is_protected("ev")
+                and (ev_actively_charging or in_modulated or pending_mode == TRYDAN_MODE_MODULATED)
+                and (
+                    icp_low
+                    or battery_grid_charging
+                    or grid_import_w > config.import_shed_threshold_w
+                )
+            ):
+                state.ev_deficit_since = None
+                _request_ev_true_pause(
+                    "battery_emergency_or_grid_charge",
+                    "ev_paused_battery_emergency",
+                )
             elif not in_modulated and pending_mode != TRYDAN_MODE_MODULATED:
                 _evaluate_fv_exclusivo_pause_or_resume(allow_start=True)
             elif pending_mode == TRYDAN_MODE_MODULATED and not ev_actively_charging:
@@ -3082,13 +3331,21 @@ def evaluate(
         def _set_hold(load_id: str, attr: str, value: datetime | None) -> None:
             setattr(state, attr, value)
 
-        if handoff_active or settling_rem_s > 0:
-            # Measurements still include a pending change: no hold may accumulate on them,
-            # except the winner of an active preemption handoff so it starts on the next
-            # eligible tick without a second full hold.
+        if (
+            handoff_active
+            or settling_rem_s > 0
+            or battery_emergency_or_grid_charge
+            or aux_rearm_hold_active
+        ):
+            # Measurements still include a pending change, or battery emergency/grid charge
+            # / safe re-arm hold is active: inhibit all increases and clear hold timers.
             for lid, attr in hold_attr.items():
                 if not (handoff_active and lid == state.handoff_preempt_winner):
                     _set_hold(lid, attr, None)
+            if battery_emergency_or_grid_charge:
+                reasons.append("increases_inhibited_battery_emergency")
+            elif aux_rearm_hold_active:
+                reasons.append("aux_safe_rearm_holding")
         else:
             blocked_by: str | None = None
             for load_id in sorted(_FLEX_LOADS, key=_priority_rank):
@@ -3171,6 +3428,44 @@ def evaluate(
             state.ev_pause_owned = False
             state.ev_pause_confirmed = False
             state.ev_pause_requested_at = None
+
+    if battery_emergency_or_grid_charge:
+        projected_icp_headroom_w = (
+            icp_headroom_w + float(tick["freed_w"]) if icp_headroom_w is not None else None
+        )
+        icp_limit_w = max(0.0, config.contracted_power_w - config.icp_margin_w)
+        alerts.append(
+            AlertItem(
+                alert_id="battery_emergency_or_grid_charge",
+                severity="critical" if icp_low else "warning",
+                title="Emergencia / carga de red en batería",
+                detail=(
+                    f"Estado Sungrow emergencia={snapshot.sungrow_emergency}, "
+                    f"carga de red batería={battery_grid_charge_w:.0f} W. "
+                    "No se contabiliza como excedente y se inhiben incrementos."
+                ),
+                target="sungrow",
+                bypass_quiet_hours=True,
+            )
+        )
+        if projected_icp_headroom_w is not None and projected_icp_headroom_w < 0.0:
+            reasons.append("battery_grid_charge_shed_insufficient")
+            alerts.append(
+                AlertItem(
+                    alert_id="battery_grid_charge_shed_insufficient",
+                    severity="critical",
+                    title="Deslastre insuficiente ante carga de batería",
+                    detail=(
+                        f"Tras deslastrar {float(tick['freed_w']):.0f} W de cargas controlables, "
+                        f"el déficit frente al límite ICP ({icp_limit_w:.0f} W de "
+                        f"{config.contracted_power_w:.0f} W) sigue siendo "
+                        f"{abs(projected_icp_headroom_w):.0f} W por cargas "
+                        "base/manuales/protegidas."
+                    ),
+                    target="icp",
+                    bypass_quiet_hours=True,
+                )
+            )
 
     # BYD in home with sun & unplugged alert (V3-M04)
     if snapshot.ev_at_home:
@@ -3435,11 +3730,16 @@ def evaluate(
             else ""
         )
     )
+    battery_emg_summary = ""
+    if snapshot.sungrow_emergency:
+        battery_emg_summary += " | Sungrow emergency"
+    if battery_grid_charging:
+        battery_emg_summary += f" | BatGrid {round(battery_grid_charge_w)} W"
     summary = (
         f"{mode_prefix}: surplus {round(usable_surplus_w)} W | "
         f"EV {rec_ev_amps} A{assist_summary} | "
         f"Heater {'on' if rec_heater_on else 'off'} ({round(heater_draw)} W) | "
-        f"{pool_summary}"
+        f"{pool_summary}{battery_emg_summary}"
     )
 
     if effective_mode == OperatingMode.OBSERVING:
@@ -3548,6 +3848,10 @@ def evaluate(
             ev_pause_owned=state.ev_pause_owned,
             ev_pause_confirmed=state.ev_pause_confirmed,
             ev_pause_switch_configured=snapshot.ev_pause_switch_configured,
+            sungrow_protection_enabled=config.sungrow_protection_enabled,
+            sungrow_emergency=snapshot.sungrow_emergency,
+            battery_grid_charging=battery_grid_charging,
+            battery_grid_charge_w=battery_grid_charge_w,
         ),
         state,
     )

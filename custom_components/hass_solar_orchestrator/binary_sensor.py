@@ -48,6 +48,13 @@ BINARY_SENSORS: tuple[OrchestratorBinaryDescription, ...] = (
         entity_category=EntityCategory.DIAGNOSTIC,
         value_fn=lambda c, _p: c.runtime_state.pool_solar_owned,
     ),
+    OrchestratorBinaryDescription(
+        key="sungrow_emergency",
+        translation_key="sungrow_emergency",
+        device_class=BinarySensorDeviceClass.PROBLEM,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=lambda _c, p: p.sungrow_emergency or p.battery_grid_charging,
+    ),
 )
 
 

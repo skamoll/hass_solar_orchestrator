@@ -56,6 +56,7 @@ SERVICE_PAYLOADS: dict[str, dict[str, Any]] = {
     "set_load_mode": {"load_id": "pool", "mode": "observing"},
     "extra_shower_today": {},
     "mute_ev_nag_today": {},
+    "set_sungrow_protection": {"enabled": False},
 }
 
 
@@ -169,6 +170,7 @@ async def test_service_handlers_enforce_admin_directly() -> None:
     coord.async_set_load_mode = AsyncMock()
     coord.async_trigger_extra_shower = AsyncMock()
     coord.async_mute_ev_nag_today = AsyncMock()
+    coord.async_set_sungrow_protection = AsyncMock()
 
     hass = MagicMock()
     hass.data = {DOMAIN: {"entry_1": coord}}

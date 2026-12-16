@@ -9,7 +9,7 @@ import math
 import re
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -85,6 +85,7 @@ from .const import (
     CONF_SOLAR_HOURLY_FORECAST_ENTITIES,
     CONF_SOLAR_POWER_ENTITY,
     CONF_STALE_TIMEOUT_SECONDS,
+    CONF_SUNGROW_PROTECTION_ENABLED,
     CONF_TARIFF_PRICE_ENTITY,
     CONF_WEATHER_ENTITY,
     DEFAULT_BATTERY_SLACK_W,
@@ -119,11 +120,13 @@ from .const import (
     DEFAULT_POOL_START_EXPORT_W,
     DEFAULT_SETTLING_LOCK_SECONDS,
     DEFAULT_STALE_TIMEOUT_SECONDS,
+    DEFAULT_SUNGROW_PROTECTION_ENABLED,
     DOMAIN,
     HEATER_CUTOFF_IDLE_MARGIN_C,
     MAX_BLACKBOX_ENTRIES,
     OperatingMode,
     ProfileName,
+    SafetyState,
     TelemetrySource,
 )
 from .engine import (
@@ -152,6 +155,7 @@ from .models import (
     DEFAULT_POOL_SEASON_ENABLED,
     DEFAULT_POOL_SEASON_END,
     DEFAULT_POOL_SEASON_START,
+    AlertItem,
     DispatchPlan,
     EnergySnapshot,
     LoadAction,
@@ -172,6 +176,31 @@ from .planner import (
     price_unit_factor,
     resolve_deadline,
 )
+from .sungrow import (
+    SUNGROW_MAX_ATTEMPTS_IN_WINDOW,
+    SUNGROW_MAX_CONSECUTIVE_FAILURES,
+    SUNGROW_MIN_SOC_REGISTER_ADDRESS,
+    SUNGROW_MIN_SOC_TARGET_PCT,
+    SUNGROW_MIN_SOC_TARGET_RAW,
+    SUNGROW_MODBUS_HUB,
+    SUNGROW_MODBUS_SLAVE,
+    SungrowProtectionState,
+    SungrowSnapshot,
+    detect_sungrow_external_change,
+    evaluate_sungrow_protection,
+    invalid_sungrow_sensors,
+    read_sungrow_snapshot,
+)
+
+try:
+    from homeassistant.components.modbus.const import DATA_MODBUS_HUBS as _MODBUS_HUBS_KEY
+except Exception:  # pragma: no cover - modbus optional runtime dependency may be absent
+    try:
+        from homeassistant.util.hass_dict import HassKey
+
+        _MODBUS_HUBS_KEY: Any = HassKey("modbus")
+    except Exception:  # pragma: no cover
+        _MODBUS_HUBS_KEY = "modbus"
 
 _LOGGER = logging.getLogger(__name__)
 STORAGE_VERSION = 1
@@ -226,6 +255,7 @@ _UNTIL_TIMESTAMP_STATE_FIELDS: tuple[str, ...] = (
     "pool_external_override_until",
     "shower_veto_until",
     "heater_comfort_lockout_until",
+    "aux_safe_rearm_until",
 )
 
 # Boot-scoped timestamps intentionally reset on restart (e.g. BOOT_GRACE).
@@ -397,6 +427,10 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
         self._energy_pv: dict[datetime, float] = {}
         self._energy_pv_at: datetime | None = None
         self._energy_pv_source: str | None = None
+        self._sungrow_state = SungrowProtectionState()
+        self._last_sungrow_snapshot: SungrowSnapshot | None = None
+        self._sungrow_diagnostics: dict[str, Any] = {}
+        self._sungrow_active_notifications: set[str] = set()
         if self.config.load_modes is None:
             self.config.load_modes = {"pool": "observing", "heater": "observing", "ev": "observing"}
 
@@ -505,6 +539,9 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
                     DEFAULT_EV_GRID_ASSIST_MAX_STARTS_PER_HOUR,
                 )
             ),
+            sungrow_protection_enabled=bool(
+                opts.get(CONF_SUNGROW_PROTECTION_ENABLED, DEFAULT_SUNGROW_PROTECTION_ENABLED)
+            ),
         )
 
     def _record_blackbox(
@@ -534,6 +571,12 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
             "quarantine",
             "conflict",
             "override",
+            "sungrow_protection",
+            "sungrow_external_change",
+            "sungrow_write",
+            "sungrow_write_aborted",
+            "sungrow_verified",
+            "sungrow_error",
         ):
             self._urgent_save = True
 
@@ -706,6 +749,11 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
             raw.get("contracted_power_confirmed") is True
             or abs(self.config.contracted_power_w - DEFAULT_CONTRACTED_POWER_W) > 0.5
         )
+        if isinstance(raw.get("sungrow_protection_enabled"), bool):
+            self.config.sungrow_protection_enabled = raw["sungrow_protection_enabled"]
+        self._sungrow_state = SungrowProtectionState.from_dict(
+            raw.get("sungrow_protection"), now, _parse_dt
+        )
         self._sync_contracted_power_issue()
         self._record_blackbox("startup", "Integración iniciada en periodo BOOT_GRACE")
 
@@ -830,6 +878,8 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
         payload["ev_mode_requested"] = self.runtime_state.ev_mode_requested
         payload["expected_heater_on"] = self._expected_heater_on
         payload["expected_pool_on"] = self._expected_pool_on
+        payload["sungrow_protection_enabled"] = self.config.sungrow_protection_enabled
+        payload["sungrow_protection"] = self._sungrow_state.as_dict()
         for load in ("heater", "pool"):
             payload[f"{load}_override"] = getattr(self.config, f"{load}_override")
             until = getattr(self.config, f"{load}_override_until")
@@ -1027,6 +1077,15 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
             if c_st and isinstance(c_st.attributes.get("current_temperature"), (int, float))
             else None
         )
+        sungrow_snap = read_sungrow_snapshot(
+            entry_data=data,
+            states_get=self.hass.states.get,
+            has_modbus_write_service=self.hass.services.has_service("modbus", "write_register"),
+            now=now,
+            fast_stale_seconds=self.config.stale_timeout_seconds,
+            modbus_hubs=self._get_modbus_hubs(),
+        )
+        self._last_sungrow_snapshot = sungrow_snap
 
         snap = EnergySnapshot(
             now=now,
@@ -1080,6 +1139,9 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
             outdoor_temp_c=outdoor_temp,
             indoor_temp_c=indoor_temp,
             critical_sensor_invalid=critical_invalid,
+            sungrow_emergency=bool(
+                self.config.sungrow_protection_enabled and sungrow_snap.emergency
+            ),
         )
         self._last_snapshot = snap
         return snap
@@ -1459,6 +1521,7 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
         previous_state = self.runtime_state
         snapshot = self._with_heater_directive(snapshot)
         plan, next_state = evaluate(snapshot, self.config, previous_state)
+        plan = await self._async_step_sungrow_protection(snapshot, plan)
         # Publish observations immediately, but commit switch-related transitions only
         # when the corresponding HA service actually returns successfully.
         pending_changes: dict[str, dict[str, Any]] = {}
@@ -1481,9 +1544,7 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
                     setattr(next_state, key, getattr(previous_state, key))
                 continue
             if act.target == "ev_mode":
-                pending_changes["ev_mode"] = {
-                    key: getattr(next_state, key) for key in ev_mode_keys
-                }
+                pending_changes["ev_mode"] = {key: getattr(next_state, key) for key in ev_mode_keys}
                 for key in ev_mode_keys:
                     setattr(next_state, key, getattr(previous_state, key))
                 continue
@@ -1593,6 +1654,497 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
                 # every entity unavailable. Flags stay set, so the next tick retries.
                 _LOGGER.exception("Failed to persist orchestrator state; will retry")
         return plan
+
+    def _get_modbus_hubs(self) -> Any:
+        """Return HA Modbus hubs mapping via DATA_MODBUS_HUBS HassKey, tolerating non-dict mocks."""
+        hass_data = getattr(self.hass, "data", None)
+        if isinstance(hass_data, Mapping):
+            if _MODBUS_HUBS_KEY in hass_data:
+                return hass_data[_MODBUS_HUBS_KEY]
+            if "modbus" in hass_data:
+                return hass_data["modbus"]
+            return None
+        get_fn = getattr(hass_data, "get", None)
+        if callable(get_fn):
+            hubs = get_fn(_MODBUS_HUBS_KEY)
+            if hubs is None:
+                hubs = get_fn("modbus")
+            return hubs
+        return None
+
+    async def _async_notify_external_min_soc(self, message: str) -> None:
+        """Create/update a persistent notification once per external Min-SoC change."""
+        notification_id = f"{DOMAIN}_sungrow_min_soc_external_{self.entry.entry_id}"
+        title = "Solar Orchestrator: Cambio externo en Min SoC Sungrow"
+        if getattr(self, "_sungrow_notif_payloads", None) is None:
+            self._sungrow_notif_payloads = {}
+        self._sungrow_notif_payloads[notification_id] = (title, message)
+        with contextlib.suppress(Exception):
+            await self.hass.services.async_call(
+                "persistent_notification",
+                "create",
+                {
+                    "title": title,
+                    "message": message,
+                    "notification_id": notification_id,
+                },
+                blocking=False,
+            )
+
+    async def _async_confirm_sungrow_before_write(
+        self,
+        prior_snap: SungrowSnapshot,
+        now: datetime,
+    ) -> tuple[bool, SungrowSnapshot, float | None, datetime | None, str | None]:
+        """Re-read current HA Sungrow state before Modbus write; abort if Min SoC rose."""
+        fresh_snap = read_sungrow_snapshot(
+            entry_data=self.entry.data,
+            states_get=self.hass.states.get,
+            has_modbus_write_service=self.hass.services.has_service("modbus", "write_register"),
+            now=now,
+            fast_stale_seconds=self.config.stale_timeout_seconds,
+            modbus_hubs=self._get_modbus_hubs(),
+        )
+        self._last_sungrow_snapshot = fresh_snap
+
+        if not fresh_snap.verified_installation:
+            self._sungrow_state.confirm_count = 0
+            self._sungrow_state.last_confirm_reported_at = None
+            self._sungrow_state.status = "unverified"
+            return (
+                False,
+                fresh_snap,
+                None,
+                None,
+                f"Instalación SH6.0RS/sungrow_sh6rs no verificada ({fresh_snap.verify_reason}).",
+            )
+
+        invalid = invalid_sungrow_sensors(fresh_snap)
+        if invalid or fresh_snap.min_soc.value is None or fresh_snap.max_soc.value is None:
+            self._sungrow_state.confirm_count = 0
+            self._sungrow_state.last_confirm_reported_at = None
+            self._sungrow_state.status = "sensor_invalid"
+            msg = (
+                "Sensores Modbus Sungrow no válidos o caducados: " + ", ".join(invalid)
+                if invalid
+                else "Sensores Modbus Sungrow no válidos antes de escribir."
+            )
+            return False, fresh_snap, None, None, msg
+
+        fresh_min = fresh_snap.min_soc.value
+        fresh_max = fresh_snap.max_soc.value
+        if fresh_max < SUNGROW_MIN_SOC_TARGET_PCT or fresh_min > fresh_max:
+            self._sungrow_state.confirm_count = 0
+            self._sungrow_state.last_confirm_reported_at = None
+            self._sungrow_state.status = "range_blocked"
+            return (
+                False,
+                fresh_snap,
+                None,
+                None,
+                f"Rango inconsistente en batería Sungrow (min={fresh_min:.1f}%, "
+                f"max={fresh_max:.1f}%).",
+            )
+
+        ext_msg = detect_sungrow_external_change(self._sungrow_state, fresh_snap)
+        if ext_msg:
+            self._urgent_save = True
+            self._record_blackbox("sungrow_external_change", ext_msg, target="sungrow")
+            await self._async_notify_external_min_soc(ext_msg)
+
+        prev_min = prior_snap.min_soc.value
+        if fresh_min >= SUNGROW_MIN_SOC_TARGET_PCT:
+            self._sungrow_state.confirm_count = 0
+            self._sungrow_state.last_confirm_reported_at = None
+            self._sungrow_state.status = "ok"
+            return False, fresh_snap, None, None, None
+
+        if prev_min is not None and fresh_min > prev_min:
+            self._sungrow_state.confirm_count = 0
+            self._sungrow_state.last_confirm_reported_at = None
+            self._sungrow_state.status = "confirming"
+            self._urgent_save = True
+            self._record_blackbox(
+                "sungrow_write_aborted",
+                f"Escritura Modbus abortada: Min SoC subió en HA "
+                f"({prev_min:.1f}% -> {fresh_min:.1f}%).",
+                target="sungrow",
+            )
+            return False, fresh_snap, None, None, None
+
+        return True, fresh_snap, fresh_min, fresh_snap.min_soc.last_reported, None
+
+    async def _async_notify_persistent(
+        self, notification_id: str, title: str, message: str
+    ) -> None:
+        """Create or update a persistent notification only when content changes."""
+        if getattr(self, "_sungrow_notif_payloads", None) is None:
+            self._sungrow_notif_payloads: dict[str, tuple[str, str]] = {}
+        payload = (title, message)
+        if self._sungrow_notif_payloads.get(notification_id) == payload:
+            return
+        self._sungrow_notif_payloads[notification_id] = payload
+        with contextlib.suppress(Exception):
+            await self.hass.services.async_call(
+                "persistent_notification",
+                "create",
+                {
+                    "title": title,
+                    "message": message,
+                    "notification_id": notification_id,
+                },
+                blocking=False,
+            )
+
+    async def _async_dismiss_persistent(self, notification_id: str) -> None:
+        """Dismiss a persistent notification if we previously raised it."""
+        if getattr(self, "_sungrow_notif_payloads", None) is None:
+            self._sungrow_notif_payloads = {}
+        if self._sungrow_notif_payloads.pop(notification_id, None) is None:
+            return
+        with contextlib.suppress(Exception):
+            await self.hass.services.async_call(
+                "persistent_notification",
+                "dismiss",
+                {"notification_id": notification_id},
+                blocking=False,
+            )
+
+    def _build_sungrow_diagnostics(
+        self, sungrow_snap: SungrowSnapshot | None, plan: DispatchPlan
+    ) -> dict[str, Any]:
+        """Build structured diagnostics payload for Sungrow SH6.0RS protection."""
+        st = self._sungrow_state
+        st.prune_window(dt_util.utcnow())
+
+        def _sensor_dict(r: Any) -> dict[str, Any] | None:
+            if r is None:
+                return None
+            return {
+                "entity_id": r.entity_id,
+                "value": r.value,
+                "valid": r.valid,
+                "reason": r.reason,
+                "last_reported": r.last_reported.isoformat() if r.last_reported else None,
+            }
+
+        shed_insufficient = any(
+            a.alert_id == "battery_grid_charge_shed_insufficient" for a in plan.alerts
+        )
+        return {
+            "enabled": self.config.sungrow_protection_enabled,
+            "verified_installation": (
+                sungrow_snap.verified_installation if sungrow_snap else False
+            ),
+            "verify_reason": sungrow_snap.verify_reason if sungrow_snap else "not_sampled",
+            "status": st.status,
+            "hub": SUNGROW_MODBUS_HUB,
+            "slave": SUNGROW_MODBUS_SLAVE,
+            "register_address": SUNGROW_MIN_SOC_REGISTER_ADDRESS,
+            "target_min_soc_pct": SUNGROW_MIN_SOC_TARGET_PCT,
+            "min_soc": (
+                sungrow_snap.min_soc.value
+                if (sungrow_snap and sungrow_snap.min_soc.valid)
+                else None
+            ),
+            "max_soc": (
+                sungrow_snap.max_soc.value
+                if (sungrow_snap and sungrow_snap.max_soc.valid)
+                else None
+            ),
+            "usable_soc": (
+                sungrow_snap.usable_soc.value
+                if (sungrow_snap and sungrow_snap.usable_soc.valid)
+                else None
+            ),
+            "physical_soc": (
+                sungrow_snap.physical_soc.value
+                if (sungrow_snap and sungrow_snap.physical_soc.valid)
+                else None
+            ),
+            "physical_soc_note": "cloud_delayed_never_mixed_with_usable",
+            "physical_soc_low": st.physical_low_active,
+            "system_state": (
+                int(sungrow_snap.system_state.value)
+                if (
+                    sungrow_snap
+                    and sungrow_snap.system_state.valid
+                    and sungrow_snap.system_state.value is not None
+                )
+                else None
+            ),
+            "emergency": plan.sungrow_emergency,
+            "battery_grid_charging": plan.battery_grid_charging,
+            "battery_grid_charge_w": plan.battery_grid_charge_w,
+            "confirm_count": st.confirm_count,
+            "attempts_in_window": len(st.write_timestamps),
+            "max_attempts_in_window": SUNGROW_MAX_ATTEMPTS_IN_WINDOW,
+            "consecutive_failures": st.consecutive_failures,
+            "max_consecutive_failures": SUNGROW_MAX_CONSECUTIVE_FAILURES,
+            "last_write_at": st.last_write_at.isoformat() if st.last_write_at else None,
+            "last_verified_at": st.last_verified_at.isoformat() if st.last_verified_at else None,
+            "last_error": st.last_error,
+            "last_change_summary": st.last_change_summary,
+            "last_known_min_soc": st.last_known_min_soc,
+            "last_external_change_summary": st.last_external_change_summary,
+            "shed_insufficient": shed_insufficient,
+            "sensors": {
+                "min_soc": _sensor_dict(sungrow_snap.min_soc if sungrow_snap else None),
+                "max_soc": _sensor_dict(sungrow_snap.max_soc if sungrow_snap else None),
+                "usable_soc": _sensor_dict(sungrow_snap.usable_soc if sungrow_snap else None),
+                "physical_soc": _sensor_dict(sungrow_snap.physical_soc if sungrow_snap else None),
+                "system_state": _sensor_dict(sungrow_snap.system_state if sungrow_snap else None),
+            },
+        }
+
+    async def _async_step_sungrow_protection(
+        self, snapshot: EnergySnapshot, plan: DispatchPlan
+    ) -> DispatchPlan:
+        """Evaluate opt-in Sungrow SH6.0RS protection, execute safe writes, and expose status."""
+        sungrow_snap = self._last_sungrow_snapshot
+        if sungrow_snap is None:
+            sungrow_snap = read_sungrow_snapshot(
+                entry_data=self.entry.data,
+                states_get=self.hass.states.get,
+                has_modbus_write_service=self.hass.services.has_service("modbus", "write_register"),
+                now=snapshot.now,
+                fast_stale_seconds=self.config.stale_timeout_seconds,
+                modbus_hubs=self._get_modbus_hubs(),
+            )
+            self._last_sungrow_snapshot = sungrow_snap
+
+        outcome = evaluate_sungrow_protection(
+            enabled=self.config.sungrow_protection_enabled,
+            snap=sungrow_snap,
+            state=self._sungrow_state,
+            now=snapshot.now,
+            effective_mode=plan.effective_mode,
+            in_boot_grace=(plan.safety_state == SafetyState.BOOT_GRACE),
+            degraded=plan.degraded,
+            safety_state=plan.safety_state,
+        )
+        failure_msg = outcome.failure_alert_message
+        extra_alerts: list[AlertItem] = []
+
+        if outcome.external_change_detail:
+            self._urgent_save = True
+            self._record_blackbox(
+                "sungrow_external_change",
+                outcome.external_change_detail,
+                target="sungrow",
+            )
+            await self._async_notify_external_min_soc(outcome.external_change_detail)
+
+        if (
+            outcome.should_write
+            and self.config.sungrow_protection_enabled
+            and sungrow_snap.verified_installation
+            and plan.effective_mode
+            not in (OperatingMode.OBSERVING, OperatingMode.MANUAL_TOTAL, OperatingMode.PAUSED)
+            and plan.safety_state == SafetyState.NORMAL
+            and not plan.degraded
+            and sungrow_snap.min_soc.valid
+            and sungrow_snap.min_soc.value is not None
+            and sungrow_snap.min_soc.value < SUNGROW_MIN_SOC_TARGET_PCT
+        ):
+            (
+                can_write,
+                sungrow_snap,
+                pre_val,
+                pre_reported_at,
+                abort_failure_msg,
+            ) = await self._async_confirm_sungrow_before_write(sungrow_snap, snapshot.now)
+            if abort_failure_msg is not None:
+                failure_msg = abort_failure_msg
+            if can_write and pre_val is not None:
+                self._sungrow_state.write_timestamps.append(snapshot.now)
+                self._sungrow_state.last_write_at = snapshot.now
+                self._sungrow_state.pending_verify_since = snapshot.now
+                self._sungrow_state.pre_write_reported_at = pre_reported_at
+                self._sungrow_state.pre_write_min_soc = pre_val
+                self._sungrow_state.confirm_count = 0
+                self._sungrow_state.last_confirm_reported_at = None
+                self._urgent_save = True
+                try:
+                    await self.hass.services.async_call(
+                        "modbus",
+                        "write_register",
+                        {
+                            "hub": SUNGROW_MODBUS_HUB,
+                            "slave": SUNGROW_MODBUS_SLAVE,
+                            "address": SUNGROW_MIN_SOC_REGISTER_ADDRESS,
+                            "value": SUNGROW_MIN_SOC_TARGET_RAW,
+                        },
+                        blocking=True,
+                    )
+                except Exception as err:
+                    self._sungrow_state.pending_verify_since = None
+                    self._sungrow_state.pre_write_reported_at = None
+                    self._sungrow_state.pre_write_min_soc = None
+                    self._sungrow_state.consecutive_failures += 1
+                    err_msg = (
+                        "Fallo al escribir registro Modbus "
+                        f"{SUNGROW_MIN_SOC_REGISTER_ADDRESS}: {err}"
+                    )
+                    self._sungrow_state.last_error = err_msg
+                    self._sungrow_state.status = (
+                        "locked_out"
+                        if self._sungrow_state.consecutive_failures
+                        >= SUNGROW_MAX_CONSECUTIVE_FAILURES
+                        else "write_failed"
+                    )
+                    self._record_blackbox("sungrow_error", err_msg, target="sungrow")
+                    failure_msg = err_msg
+                else:
+                    self._sungrow_state.status = "verifying"
+                    change_msg = (
+                        f"Min SoC Sungrow {pre_val:.1f}% < 15%: enviado registro "
+                        f"{SUNGROW_MIN_SOC_REGISTER_ADDRESS}={SUNGROW_MIN_SOC_TARGET_RAW} (15%), "
+                        "pendiente verificación."
+                    )
+                    self._sungrow_state.last_change_summary = change_msg
+                    self._record_blackbox(
+                        "sungrow_write", change_msg, target="sungrow", executed=True
+                    )
+                    await self._async_notify_persistent(
+                        f"{DOMAIN}_sungrow_min_soc_change_{self.entry.entry_id}",
+                        "Solar Orchestrator: Protección Sungrow Min SoC",
+                        change_msg,
+                    )
+
+        if outcome.event_type == "verified_change" and outcome.event_detail:
+            self._urgent_save = True
+            self._record_blackbox(
+                "sungrow_verified", outcome.event_detail, target="sungrow", executed=True
+            )
+            await self._async_notify_persistent(
+                f"{DOMAIN}_sungrow_min_soc_change_{self.entry.entry_id}",
+                "Solar Orchestrator: Min SoC Sungrow verificado",
+                outcome.event_detail,
+            )
+        elif outcome.event_type in ("verify_failed", "verify_timeout") and outcome.event_detail:
+            self._urgent_save = True
+            self._record_blackbox("sungrow_error", outcome.event_detail, target="sungrow")
+
+        failure_nid = f"{DOMAIN}_sungrow_failure_{self.entry.entry_id}"
+        if self.config.sungrow_protection_enabled and failure_msg:
+            sev = (
+                "critical"
+                if self._sungrow_state.status
+                in ("locked_out", "retry_limit_reached", "write_failed", "range_blocked")
+                else "warning"
+            )
+            extra_alerts.append(
+                AlertItem(
+                    alert_id="sungrow_protection_failure",
+                    severity=sev,
+                    title="Protección Sungrow: incidencia",
+                    detail=failure_msg,
+                    target="sungrow",
+                    bypass_quiet_hours=True,
+                )
+            )
+            await self._async_notify_persistent(
+                failure_nid,
+                "Solar Orchestrator: Fallo protección Sungrow",
+                failure_msg,
+            )
+        elif self._sungrow_state.last_error is None or not self.config.sungrow_protection_enabled:
+            await self._async_dismiss_persistent(failure_nid)
+
+        phys_nid = f"{DOMAIN}_sungrow_physical_low_{self.entry.entry_id}"
+        if self.config.sungrow_protection_enabled and self._sungrow_state.physical_low_active:
+            phys_val = sungrow_snap.physical_soc.value
+            phys_txt = f"{phys_val:.1f}%" if phys_val is not None else "bajo"
+            phys_msg = (
+                f"SoC físico en nube ({sungrow_snap.physical_soc.entity_id}) = {phys_txt}. "
+                "Lectura física con retraso, mantenida separada del SoC útil."
+            )
+            extra_alerts.append(
+                AlertItem(
+                    alert_id="sungrow_physical_soc_low",
+                    severity=(
+                        "critical" if (phys_val is not None and phys_val < 10.5) else "warning"
+                    ),
+                    title="Batería física baja (nube)",
+                    detail=phys_msg,
+                    target="sungrow",
+                    bypass_quiet_hours=True,
+                )
+            )
+            await self._async_notify_persistent(
+                phys_nid,
+                "Solar Orchestrator: Batería física baja",
+                phys_msg,
+            )
+        else:
+            await self._async_dismiss_persistent(phys_nid)
+
+        shed_insuff = next(
+            (a for a in plan.alerts if a.alert_id == "battery_grid_charge_shed_insufficient"),
+            None,
+        )
+        shed_nid = f"{DOMAIN}_shed_insufficient_{self.entry.entry_id}"
+        if shed_insuff is not None:
+            await self._async_notify_persistent(shed_nid, shed_insuff.title, shed_insuff.detail)
+        else:
+            await self._async_dismiss_persistent(shed_nid)
+
+        diag = self._build_sungrow_diagnostics(sungrow_snap, plan)
+        self._sungrow_diagnostics = diag
+        merged_alerts = (*plan.alerts, *extra_alerts)
+        summary = plan.decision_summary
+        if self.config.sungrow_protection_enabled:
+            summary = f"{summary} | Sungrow {self._sungrow_state.status}"
+        return replace(
+            plan,
+            alerts=merged_alerts,
+            decision_summary=summary,
+            sungrow_protection_enabled=self.config.sungrow_protection_enabled,
+            sungrow_protection_status=self._sungrow_state.status,
+            sungrow_diagnostics=diag,
+        )
+
+    async def async_set_sungrow_protection(self, enabled: bool) -> None:
+        """Enable or disable opt-in Sungrow SH6.0RS protection persistently (admin)."""
+        self.config.sungrow_protection_enabled = bool(enabled)
+        if enabled:
+            self._sungrow_state.consecutive_failures = 0
+            self._sungrow_state.last_error = None
+            self._sungrow_state.pending_verify_since = None
+            self._sungrow_state.pre_write_reported_at = None
+            self._sungrow_state.pre_write_min_soc = None
+            self._sungrow_state.confirm_count = 0
+            self._sungrow_state.last_confirm_reported_at = None
+            self._record_blackbox(
+                "sungrow_protection",
+                "Protección Sungrow SH6.0RS activada (opt-in)",
+                target="sungrow",
+            )
+        else:
+            self._sungrow_state.confirm_count = 0
+            self._sungrow_state.last_confirm_reported_at = None
+            self._sungrow_state.pending_verify_since = None
+            self._sungrow_state.pre_write_reported_at = None
+            self._sungrow_state.pre_write_min_soc = None
+            self._sungrow_state.physical_low_active = False
+            self._sungrow_state.last_known_min_soc = None
+            self._sungrow_state.last_external_change_summary = None
+            self._sungrow_state.status = "disabled"
+            await self._async_dismiss_persistent(f"{DOMAIN}_sungrow_failure_{self.entry.entry_id}")
+            await self._async_dismiss_persistent(
+                f"{DOMAIN}_sungrow_physical_low_{self.entry.entry_id}"
+            )
+            await self._async_dismiss_persistent(
+                f"{DOMAIN}_sungrow_min_soc_external_{self.entry.entry_id}"
+            )
+            self._record_blackbox(
+                "sungrow_protection",
+                "Protección Sungrow SH6.0RS desactivada",
+                target="sungrow",
+            )
+        await self.async_save_state()
+        await self.async_request_refresh()
 
     async def async_set_mode(
         self, mode: OperatingMode, duration_minutes: int | None = None
@@ -2499,8 +3051,19 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
                 "ev_pause_owned": plan.ev_pause_owned if plan else False,
                 "ev_pause_confirmed": plan.ev_pause_confirmed if plan else False,
                 "ev_pause_switch_configured": (plan.ev_pause_switch_configured if plan else False),
+                "sungrow_protection_enabled": self.config.sungrow_protection_enabled,
+                "sungrow_protection_status": (
+                    plan.sungrow_protection_status if plan else self._sungrow_state.status
+                ),
+                "sungrow_emergency": plan.sungrow_emergency if plan else False,
+                "battery_grid_charging": plan.battery_grid_charging if plan else False,
+                "battery_grid_charge_w": plan.battery_grid_charge_w if plan else 0.0,
+                "sungrow_protection": (
+                    dict(plan.sungrow_diagnostics) if plan else dict(self._sungrow_diagnostics)
+                ),
             },
             "config": {
+                "sungrow_protection_enabled": self.config.sungrow_protection_enabled,
                 "ev_grid_assist_enabled": self.config.ev_grid_assist_enabled,
                 "contracted_power_w": self.config.contracted_power_w,
                 "icp_margin_w": self.config.icp_margin_w,
