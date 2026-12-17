@@ -19,10 +19,11 @@ It only *recommends*; the reactive engine keeps every electrical safety guard.
 
 from __future__ import annotations
 
+import logging
 import math
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from statistics import median
 from typing import Any
@@ -37,6 +38,25 @@ STATUS_NO_DATA = "no_data"
 STATUS_OK = "ok"  # comfort met without grid
 STATUS_GRID = "grid_planned"  # comfort met with planned grid heating
 STATUS_AT_RISK = "at_risk"  # a comfort time cannot be met
+
+_LOGGER = logging.getLogger(__name__)
+
+LEARNER_SCHEMA_VERSION = 2
+MIN_CYCLE_COVERAGE = 0.98  # share of a cycle (heating + settle) with power AND temperature
+
+# Why a heating cycle was not used as a calibration sample.
+REJECT_COVERAGE = "insufficient_coverage"
+REJECT_GAP = "gap"  # observations interrupted (restart, stalled coordinator)
+REJECT_FLOW_UNKNOWN = "unknown_flow"
+REJECT_DRAW = "draw_during_cycle"
+REJECT_REHEAT = "reheated_before_peak"  # heating resumed while the peak settled
+REJECT_SMALL = "too_small"
+
+# Calibration status exposed in HeaterLearner.as_dict().
+CALIBRATION_UNCALIBRATED = "uncalibrated"
+CALIBRATION_LEARNING = "learning"
+CALIBRATION_OK = "calibrated"
+CALIBRATION_INSUFFICIENT = "insufficient_coverage"
 
 
 # --------------------------------------------------------------------------- model
@@ -103,6 +123,11 @@ class HeaterLearner:
     c_samples: list[float] = field(default_factory=list)
     k_samples: list[float] = field(default_factory=list)
     cutoff_samples: list[float] = field(default_factory=list)
+    # calibration diagnostics (persisted)
+    cap_source: str = "default"  # learned | stored | configured | default
+    last_cycle: dict[str, Any] | None = None
+    rejected_cycles: dict[str, int] = field(default_factory=dict)
+    discarded: list[dict[str, Any]] = field(default_factory=list)
     # transient state (not persisted)
     _last_t: datetime | None = None
     _cycle: dict[str, Any] | None = None
@@ -115,6 +140,8 @@ class HeaterLearner:
     HEAT_W = 500.0
     IDLE_W = 20.0
     MAX_SAMPLES = 10
+    MAX_TICK_S = 120.0
+    SETTLE_S = 300.0
 
     def observe(
         self,
@@ -124,14 +151,40 @@ class HeaterLearner:
         flow_l_min: float | None,
         switch_on: bool,
     ) -> None:
-        dt_s = 0.0 if self._last_t is None else (now - self._last_t).total_seconds()
+        """One coordinator tick. ``None`` means unknown/stale, never zero.
+
+        A capacity sample only counts energy actually observed over a temperature rise
+        actually observed: cycles whose power/temperature coverage is below
+        ``MIN_CYCLE_COVERAGE``, interrupted by a gap, with unknown flow, with draws or
+        reheated before the peak settled are rejected (see ``last_cycle``).
+        """
+        raw_dt = 0.0 if self._last_t is None else (now - self._last_t).total_seconds()
+        gap = self._last_t is not None and not 0.0 <= raw_dt <= self.MAX_TICK_S
         self._last_t = now
-        if not 0 < dt_s <= 120:
-            dt_s = 0.0  # gap: do not integrate, do not end cycles on stale data
+        dt_s = raw_dt if 0.0 < raw_dt <= self.MAX_TICK_S else 0.0
         flow = max(0.0, flow_l_min or 0.0)
         self._observe_demand(now, flow if flow_l_min is not None else None, dt_s)
+        if gap:  # unseen time: energy and peak of the running cycle are unknown
+            self._reject(now, self._cycle or self._post, REJECT_GAP)
+            self._cycle = self._post = None
+        known = temp_c is not None and power_w is not None
+        segment = self._cycle or self._post
+        if segment is not None and dt_s > 0:
+            segment["total_s"] += dt_s
+            if known:
+                segment["covered_s"] += dt_s
+            if flow_l_min is None:
+                segment["flow_unknown"] = True
+            else:
+                segment["flow_l"] += flow * dt_s / 60
         if temp_c is None or power_w is None:
             self._idle = None
+            if self._cycle is not None and dt_s > 0:
+                # Provisional: kept only if the next known sample is still heating.
+                self._cycle["pending_kwh"] += self._cycle["last_w"] * dt_s / 3_600_000
+                self._cycle["last_known"] = False
+            if self._post is not None:
+                self._post["thermostat"] = self._post["thermostat"] and switch_on
             return
         heating = power_w > self.HEAT_W
         if heating:
@@ -141,23 +194,40 @@ class HeaterLearner:
         # --- heating cycles -> C and thermostat cut-off
         if heating:
             if self._cycle is None:
-                self._cycle = {"t0": temp_c, "kwh": 0.0, "flow_l": 0.0}
+                if self._post is not None:
+                    self._reject(now, self._post, REJECT_REHEAT)
+                self._cycle = {
+                    "t0": temp_c,
+                    "kwh": 0.0,
+                    "flow_l": 0.0,
+                    "total_s": 0.0,
+                    "covered_s": 0.0,
+                    "flow_unknown": False,
+                    "pending_kwh": 0.0,
+                }
                 self._post = None
-            self._cycle["kwh"] += power_w * dt_s / 3_600_000
-            self._cycle["flow_l"] += flow * dt_s / 60
+            else:
+                self._cycle["kwh"] += self._cycle["pending_kwh"] + power_w * dt_s / 3_600_000
+                self._cycle["pending_kwh"] = 0.0
+            self._cycle["last_w"] = power_w
+            self._cycle["last_known"] = True
         elif self._cycle is not None:
             # Sensor lags the element: track the peak for 5 minutes after it stops.
+            # The stop is only located if the previous sample was known and heating.
+            clean_end = bool(self._cycle.get("last_known"))
             self._post = {
                 **self._cycle,
                 "end": now,
                 "peak": temp_c,
-                "thermostat": switch_on,
+                "clean_end": clean_end,
+                "thermostat": switch_on and clean_end,
             }
             self._cycle = None
         if self._post is not None and not heating:
             self._post["peak"] = max(self._post["peak"], temp_c)
-            self._post["flow_l"] += flow * dt_s / 60
-            if (now - self._post["end"]).total_seconds() >= 300:
+            # Relay off at any point while settling: maybe an external stop, not a cut-off.
+            self._post["thermostat"] = self._post["thermostat"] and switch_on
+            if (now - self._post["end"]).total_seconds() >= self.SETTLE_S:
                 self._finish_cycle(self._post)
                 self._post = None
 
@@ -181,12 +251,56 @@ class HeaterLearner:
             m = self.model
             m.ambient_c = _clamp("ambient_c", m.ambient_c + 0.001 * (temp_c - m.ambient_c))
 
+    @staticmethod
+    def _coverage(cyc: Mapping[str, Any]) -> float:
+        total = float(cyc.get("total_s", 0.0))
+        return float(cyc.get("covered_s", 0.0)) / total if total > 0 else 0.0
+
+    def _cycle_problem(self, cyc: Mapping[str, Any]) -> str | None:
+        if cyc.get("flow_unknown"):
+            return REJECT_FLOW_UNKNOWN
+        if self._coverage(cyc) < MIN_CYCLE_COVERAGE:
+            return REJECT_COVERAGE
+        if float(cyc["flow_l"]) >= 2.0:
+            return REJECT_DRAW
+        return None
+
+    def _record(
+        self, now: datetime, cyc: Mapping[str, Any] | None, reason: str | None, **extra: Any
+    ) -> None:
+        if cyc is None:
+            return
+        self.last_cycle = {
+            "at": now.isoformat(),
+            "accepted": reason is None,
+            "reason": reason,
+            "coverage": round(self._coverage(cyc), 3),
+            "kwh": round(float(cyc.get("kwh", 0.0)), 4),
+            **extra,
+        }
+        if reason is not None:
+            self.rejected_cycles[reason] = self.rejected_cycles.get(reason, 0) + 1
+
+    def _reject(self, now: datetime, cyc: Mapping[str, Any] | None, reason: str) -> None:
+        self._record(now, cyc, reason)
+
     def _finish_cycle(self, cyc: Mapping[str, Any]) -> None:
+        end = cyc["end"]
         d_t = float(cyc["peak"]) - float(cyc["t0"])
-        if cyc["flow_l"] < 2.0 and d_t > 3.0 and cyc["kwh"] > 0.1:
+        problem = self._cycle_problem(cyc)
+        if problem is None and not (d_t > 3.0 and cyc["kwh"] > 0.1):
+            problem = REJECT_SMALL
+        self._record(end, cyc, problem, delta_c=round(d_t, 2))
+        if problem is None:
             self._push(self.c_samples, cyc["kwh"] / d_t)
             self.model.cap_kwh_per_c = _clamp("cap_kwh_per_c", median(self.c_samples))
-        if cyc["thermostat"] and float(cyc["peak"]) > 30.0:
+            self.cap_source = "learned"
+        if (
+            self._cycle_problem(cyc) is None
+            and cyc.get("clean_end", True)
+            and cyc["thermostat"]
+            and float(cyc["peak"]) > 30.0
+        ):
             self._push(self.cutoff_samples, float(cyc["peak"]))
             self.model.max_c = _clamp("max_c", median(self.cutoff_samples))
 
@@ -222,27 +336,64 @@ class HeaterLearner:
         bucket.append(value)
         del bucket[: -self.MAX_SAMPLES]
 
+    # calibration status -------------------------------------------------------
+    @property
+    def cap_confidence(self) -> str:
+        n = len(self.c_samples) if self.cap_source == "learned" else 0
+        return "high" if n >= 5 else "medium" if n >= 3 else "low"
+
+    @property
+    def calibration_status(self) -> str:
+        if self.last_cycle and self.last_cycle.get("reason") == REJECT_COVERAGE:
+            return CALIBRATION_INSUFFICIENT
+        if self.cap_source != "learned" or not self.c_samples:
+            return CALIBRATION_UNCALIBRATED
+        return CALIBRATION_OK if len(self.c_samples) >= 3 else CALIBRATION_LEARNING
+
     # persistence --------------------------------------------------------------
     def as_dict(self) -> dict[str, Any]:
         return {
+            "version": LEARNER_SCHEMA_VERSION,
             "model": self.model.as_dict(),
             "demand_l_by_hour": {str(h): round(v, 2) for h, v in self.demand_l_by_hour.items()},
             "c_samples": [round(x, 5) for x in self.c_samples],
             "k_samples": [round(x, 4) for x in self.k_samples],
             "cutoff_samples": [round(x, 2) for x in self.cutoff_samples],
+            "calibration": {
+                "status": self.calibration_status,
+                "cap_source": self.cap_source,
+                "cap_confidence": self.cap_confidence,
+                "min_coverage": MIN_CYCLE_COVERAGE,
+                "last_cycle": None if self.last_cycle is None else dict(self.last_cycle),
+                "rejected_cycles": dict(self.rejected_cycles),
+                "discarded": [dict(d) for d in self.discarded],
+            },
         }
 
     @classmethod
-    def from_dict(cls, raw: Mapping[str, Any] | None) -> HeaterLearner:
-        learner = cls()
+    def from_dict(
+        cls, raw: Mapping[str, Any] | None, defaults: HeaterModel | None = None
+    ) -> HeaterLearner:
+        """Restore, sanitising incompatible history idempotently.
+
+        Capacity samples outside the physical bounds (left by the partial-energy bias)
+        are dropped, and so is a stored capacity pinned at a bound without valid samples;
+        UA samples derived from that capacity go too. Fallback: ``defaults`` (configured)
+        or the built-in model, with low confidence. Valid calibrations are kept.
+        """
+        fallback = replace(defaults) if defaults is not None else HeaterModel()
+        fallback_source = "configured" if defaults is not None else "default"
+        learner = cls(model=replace(fallback), cap_source=fallback_source)
         if not isinstance(raw, Mapping):
             return learner
         model_raw = raw.get("model")
+        raw_cap: float | None = None
         if isinstance(model_raw, Mapping):
             for key in _BOUNDS:
                 val = _num(model_raw.get(key))
                 if val is not None:
                     setattr(learner.model, key, _clamp(key, val))
+            raw_cap = _num(model_raw.get("cap_kwh_per_c"))
         demand = raw.get("demand_l_by_hour")
         if isinstance(demand, Mapping):
             for k, v in demand.items():
@@ -254,7 +405,86 @@ class HeaterLearner:
             if isinstance(vals, list):
                 clean = [x for x in (_num(v) for v in vals) if x is not None]
                 setattr(learner, key, clean[-cls.MAX_SAMPLES :])
+        learner._restore_diagnostics(raw.get("calibration"))
+        learner._sanitise(raw_cap, fallback, fallback_source)
         return learner
+
+    def _restore_diagnostics(self, raw: Any) -> None:
+        if not isinstance(raw, Mapping):
+            return
+        last = raw.get("last_cycle")
+        if isinstance(last, Mapping):
+            self.last_cycle = {
+                k: v
+                for k, v in last.items()
+                if isinstance(k, str) and (v is None or isinstance(v, str | bool | int | float))
+            }
+        rejected = raw.get("rejected_cycles")
+        if isinstance(rejected, Mapping):
+            for k, v in rejected.items():
+                n = _int(v)
+                if isinstance(k, str) and n is not None and n >= 0:
+                    self.rejected_cycles[k] = n
+        discarded = raw.get("discarded")
+        if isinstance(discarded, list):
+            for d in discarded:
+                if isinstance(d, Mapping) and isinstance(d.get("key"), str):
+                    self._note_discard(
+                        d["key"],
+                        str(d.get("reason", "")),
+                        [x for x in (_num(v) for v in d.get("values") or []) if x is not None],
+                        log=False,
+                    )
+        source = raw.get("cap_source")
+        if source in ("learned", "stored", "configured", "default"):
+            self.cap_source = source
+
+    def _note_discard(
+        self, key: str, reason: str, values: Sequence[float], *, log: bool = True
+    ) -> None:
+        entry = {"key": key, "reason": reason, "values": [round(v, 5) for v in values][:10]}
+        if entry in self.discarded:
+            return
+        self.discarded.append(entry)
+        del self.discarded[: -self.MAX_SAMPLES]
+        if log:
+            _LOGGER.warning("Heater learner: discarded %s (%s): %s", key, reason, entry["values"])
+
+    def _sanitise(self, raw_cap: float | None, fallback: HeaterModel, source: str) -> None:
+        lo, hi = _BOUNDS["cap_kwh_per_c"]
+        valid = [x for x in self.c_samples if lo <= x <= hi]
+        bad = [x for x in self.c_samples if not lo <= x <= hi]
+        self.c_samples = valid
+        contaminated = bool(bad)
+        if bad:
+            self._note_discard("c_samples", "out_of_physical_range", bad)
+        pinned = (
+            raw_cap is not None
+            and not valid
+            and (raw_cap <= lo or raw_cap >= hi)
+            and not math.isclose(raw_cap, fallback.cap_kwh_per_c)
+        )
+        if pinned:
+            contaminated = True
+            self._note_discard("cap_kwh_per_c", "pinned_at_bound_without_samples", [raw_cap])
+        if valid:
+            self.model.cap_kwh_per_c = _clamp("cap_kwh_per_c", median(valid))
+            self.cap_source = "learned"
+        elif contaminated:
+            self.model.cap_kwh_per_c = fallback.cap_kwh_per_c
+            self.cap_source = source
+        elif self.cap_source == "learned":
+            self.cap_source = "stored" if raw_cap is not None else source
+        if contaminated:
+            # UA = k·C was computed with the discarded capacity.
+            if self.k_samples:
+                self._note_discard(
+                    "k_samples", "derived_from_discarded_capacity", list(self.k_samples)
+                )
+            self.k_samples = []
+            self.model.ua_w_per_k = fallback.ua_w_per_k
+        self.k_samples = [x for x in self.k_samples if 0.0 < x < 20.0]
+        self.cutoff_samples = [x for x in self.cutoff_samples if 30.0 <= x <= 80.0]
 
 
 # --------------------------------------------------------------------------- plan

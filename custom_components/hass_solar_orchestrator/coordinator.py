@@ -23,6 +23,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.loader import async_get_integration
 from homeassistant.util import dt as dt_util
 
+from .acs_observer import AcsObserver
 from .const import (
     BATTERY_SOC_SCALES,
     CONF_BATTERY_POWER_ENTITY,
@@ -422,6 +423,8 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
         self._shadow = ShadowTracker()
         # Water-heater thermal model + hot-water comfort plan (drives the engine directive).
         self._heater = HeaterLearner()
+        # Passive hot-water observer (shadow only): never feeds actuators.
+        self._acs = AcsObserver()
         self.heater_plan: HeaterPlan | None = None
         self._schedule_specs: tuple[ComfortSpec, ...] = ()
         self._schedule_raw: dict[str, Any] = {}
@@ -739,6 +742,13 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
         self._pool_last_discrepancy_sample_at = None
         self._pool_discrepancy_cycle_at = self.runtime_state.pool_last_changed_at
         self._heater = HeaterLearner.from_dict(raw.get("heater_learner"))
+        try:
+            self._acs = AcsObserver.from_dict(
+                raw.get("acs_observer"), now, dt_util.get_default_time_zone()
+            )
+        except Exception:
+            _LOGGER.exception("Stored ACS observer state discarded")
+            self._acs = AcsObserver()
         base_load = raw.get("planner_base_load_w")
         if isinstance(base_load, dict):
             self._base_load = BaseLoadLearner(initial=base_load)
@@ -888,6 +898,10 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
         payload["expected_pool_on"] = self._expected_pool_on
         payload["sungrow_protection_enabled"] = self.config.sungrow_protection_enabled
         payload["sungrow_protection"] = self._sungrow_state.as_dict()
+        try:
+            payload["acs_observer"] = self._acs.as_dict()
+        except Exception:
+            _LOGGER.exception("ACS observer state not serializable; skipped")
         for load in ("heater", "pool"):
             payload[f"{load}_override"] = getattr(self.config, f"{load}_override")
             until = getattr(self.config, f"{load}_override_until")
@@ -1706,6 +1720,12 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
         except Exception:
             # The planner is advisory: a bug there must never disturb the control loop.
             _LOGGER.exception("Hourly planner failed; control loop unaffected")
+
+        try:
+            self._update_acs_observer(snapshot)
+        except Exception:
+            # Shadow observer: its failures never touch orders, relays or the plan.
+            _LOGGER.exception("ACS observer failed; control loop unaffected")
 
         ev_pause_alert_ids = frozenset(
             a.alert_id
@@ -3160,6 +3180,32 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
         self._heater_live_margin_active = True
         return replace(snapshot, heater_comfort_heat_now=True, heater_comfort_target_c=target)
 
+    def _update_acs_observer(self, snapshot: EnergySnapshot) -> None:
+        """Feed the passive hot-water observer (read-only; heavy work is cached)."""
+        now = snapshot.now
+        tz = dt_util.get_default_time_zone()
+        data = {**self.entry.data, **self.entry.options}
+        entity_id = (
+            data.get(CONF_HEATER_FLOW_ENTITY)
+            or "sensor.galeria_galeria_sensor_termo_galeria_caudal_instantaneo"
+        )
+        flow, reported_at = self._read_float_with_ts(entity_id)
+        self._acs.observe(now, flow, reported_at, tz)
+        self._acs.refresh(
+            now,
+            tz,
+            temp_c=snapshot.heater_temp_c if self._heater_temp_fresh(now) else None,
+            model=self._heater.model,
+            plan=self.heater_plan,
+        )
+
+    def _acs_payload(self) -> dict[str, Any]:
+        try:
+            return self._acs.payload(dt_util.utcnow(), dt_util.get_default_time_zone())
+        except Exception as err:
+            _LOGGER.debug("ACS observer payload failed", exc_info=True)
+            return {"mode": "shadow", "error": type(err).__name__}
+
     def get_heater_plan_payload(self) -> dict[str, Any]:
         """JSON payload for the hot-water comfort plan card and sensor."""
         return {
@@ -3171,6 +3217,7 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
             "comfort_temp_c": self.config.heater_comfort_temp_c,
             "plan": self.heater_plan.as_dict() if self.heater_plan else None,
             "learner": self._heater.as_dict(),
+            "acs": self._acs_payload(),
         }
 
     def get_hourly_plan_payload(self) -> dict[str, Any]:
