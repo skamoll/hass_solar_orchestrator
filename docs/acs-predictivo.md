@@ -39,3 +39,22 @@ Consultas de solo lectura por Hub, agregadas por día local desde el 17 de novie
 Es una comprobación de orden de magnitud. La estratificación, la posición de la sonda y los intervalos sin cambios impiden usar este tramo como calibración definitiva. No prolongar lecturas caducadas para control en vivo. Verificar por separado la marca de último informe y de último cambio.
 
 El detector de la rama se probó con 1098 registros de consultas consecutivas entre 06:40 y 07:40. Estimó 28,2 y 46,0 L en los dos consumos principales y 2,3 y 1,6 L en los menores. Son volúmenes del caudalímetro, pendientes de contrastar con un contador acumulado. Las pruebas del predictor siguen siendo sintéticas.
+
+## Comprobación del contador y prueba retrospectiva parcial
+
+Para el 17 de diciembre, la diferencia del contador acumulado entre las 06:44 y las 06:54 fue de unos 28,4 L. Entre las 07:10 y las 07:32 fue de unos 46,2 L al arrastrar la última lectura del tramo anterior. El detector por caudal dio 28,2 y 46,0 L. Ambos sensores pueden compartir el mismo caudalímetro.
+
+Se ensayó predict_draws desde el 17 de noviembre hasta el 17 de diciembre para las mañanas de 06:00 a 09:00 de Madrid. Se aproximaron episodios con diferencias del contador por tramos de dos minutos, uniendo pausas de hasta dos minutos y reteniendo episodios de al menos 10 L. Para cada día se usaron solo mañanas anteriores, sin calendario festivo. Tras siete días iniciales, en 18 mañanas de lunes a viernes, el error absoluto medio de volumen fue de 21,8 L. El 17 se anticiparon unos 44 L a las 07:18 y se observaron unos 74 L en dos episodios. El primero quedó fuera de la previsión.
+
+Esta prueba aproxima el histórico con agregados parciales, sin comprobar cobertura intradía ni representar consumos menores. No valida el control. Hasta comparar con días completos, conservar horarios manuales, presentar incertidumbre y evitar inferir demanda nula cuando no hay patrones. Evaluar por separado anticipación del primer consumo y volumen total, incluyendo días atípicos.
+
+## Auditoría de Opus del 17 de diciembre — borrador sin desplegar
+
+La restauración de una copia de los datos reales descarta las tres muestras inválidas y conserva 0,104 kWh/°C con estado sin calibrar tras una segunda lectura. El ensayo continuo da 0,10371 y el de cobertura parcial rechaza el ciclo. Los ciclos con caudal desconocido o 6 L/min tampoco aportan muestras.
+
+Antes de integrar quedan estas correcciones y pruebas de regresión.
+
+- Validar el cociente antes de insertar cada muestra, además de sanear al restaurar. Con 1040 W durante 400 s, subida lineal de 30 a 40 °C, caudal cero y muestreo cada 10 s seguido de reposo se admite 0,01127 y vuelve a fijarse 0,020. Rechazarlo y conservar el modelo anterior. Añadir tests de migración, huecos y ciclos parciales en test_acs_calibration.py.
+- Sin patrones, marcar riesgo desconocido y evitar presentar viabilidad afirmativa por lista vacía. Revisar la confianza cuando la calibración es insuficiente.
+- La suite dio 374 pruebas correctas y dos fallidas. El simulador del 25 de octubre omite la hora repetida al avanzar en hora local. Repitiendo en UTC se obtuvieron 90 000 s de cobertura. Añadir también marzo. Tras el primer consumo simulado quedaban 39,7 °C, por encima de 38 °C, por lo que la recuperación al objetivo es cero. La preparación para el siguiente consumo exige 39 minutos. Verificar ambas magnitudes por separado.
+- Ruff señala cuatro líneas largas en test_acs_observer.py. Repetir auditoría completa tras corregirlas. No desplegar este borrador.
