@@ -31,3 +31,11 @@ Validar también reinicio, sensores obsoletos, noche, batería en reserva, ducha
 ## Cobertura histórica comprobada el 17 de diciembre
 
 Consultas de solo lectura por Hub, agregadas por día local desde el 17 de noviembre incluido hasta el 17 de diciembre excluido. El caudal y la temperatura presentan registros en 30 de 30 días. La potencia del enchufe y la del circuito P10 presentan cambios en 28 de 30, sin tramos el 20 de noviembre ni el 10 de diciembre. La ausencia de cambios no prueba que falten datos ni que el consumo sea cero. Recuperar el estado inicial y comprobar disponibilidad y continuidad antes de aceptar cada ciclo. Integrar caudal por tiempo, nunca multiplicar la media de cambios por la duración del día. Estos recuentos no equivalen a una simulación retrospectiva.
+
+## Caso independiente para la revisión térmica
+
+17 de diciembre de 2026 de 08:00 a 09:00 en Madrid. En el historial del Hub la sonda pasó de 29,53 a 43,03 °C (última lectura 08:59:48), con caudal máximo registrado de 0,178 L/min. El enchufe indicó 1024–1038 W y P10 registró 1041–1063 W. Integrar por intervalos el último valor del enchufe arroja aproximadamente 1,031 kWh. La capacidad aparente de ese tramo es 0,076 kWh/°C. El valor almacenado de 0,020 habría anticipado el salto en unos 16 minutos sin pérdidas, frente a los 60 observados.
+
+Es una comprobación de orden de magnitud. La estratificación, la posición de la sonda y los intervalos sin cambios impiden usar este tramo como calibración definitiva. No prolongar lecturas caducadas para control en vivo. Verificar por separado la marca de último informe y de último cambio.
+
+El detector de la rama se probó con 1098 registros de consultas consecutivas entre 06:40 y 07:40. Estimó 28,2 y 46,0 L en los dos consumos principales y 2,3 y 1,6 L en los menores. Son volúmenes del caudalímetro, pendientes de contrastar con un contador acumulado. Las pruebas del predictor siguen siendo sintéticas.
