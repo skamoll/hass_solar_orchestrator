@@ -897,3 +897,395 @@ async def test_placeholder_contracted_power_raises_repair_until_set(make_coordin
     await coord2.async_load_state()
     ir.async_create_issue.assert_not_called()
     ir.async_delete_issue.assert_called_once()
+
+
+async def test_heater_5min_sensor_10s_ticks_dedup_and_preserve_count(make_coordinator, monkeypatch):
+    """5-min power sensor evaluated every 10s must require 3 distinct fresh post-order samples."""
+    from custom_components.hass_solar_orchestrator.const import (
+        CONF_HEATER_POWER_ENTITY,
+        CONF_HEATER_TEMP_ENTITY,
+    )
+
+    clock = [NOW]
+    monkeypatch.setattr(integration.dt_util, "utcnow", lambda: clock[0])
+
+    coord, _ = make_coordinator()
+    coord.entry.data[CONF_HEATER_POWER_ENTITY] = "sensor.water_power"
+    coord.entry.data[CONF_HEATER_TEMP_ENTITY] = "sensor.water"
+    coord.runtime_state.started_at = NOW - timedelta(minutes=10)
+    coord.runtime_state.heater_solar_owned = True
+    coord.runtime_state.heater_last_changed_at = NOW
+    coord._expected_heater_on = True
+
+    states: dict[str, SimpleNamespace] = {}
+    coord.hass.states.get.side_effect = states.get
+
+    def set_state(entity: str, value: str, ts: datetime, unit: str = "W") -> None:
+        states[entity] = SimpleNamespace(
+            state=value,
+            attributes={"unit_of_measurement": unit},
+            last_reported=ts,
+        )
+
+    set_state("switch.water", "on", NOW, "")
+    set_state("sensor.water", "21.5", NOW, "°C")
+    # Pre-order sample (60s before turn-on): must never count.
+    set_state("sensor.water_power", "1.0", NOW - timedelta(seconds=60))
+
+    async def tick(at: datetime) -> None:
+        clock[0] = at
+        set_state("sensor.grid", "-2000", at)
+        set_state("sensor.solar", "2.5", at, "kW")
+        set_state("sensor.water", "21.5", at, "°C")
+        await coord._async_update_data()
+
+    # Ticks up to 290s with pre-order sample only: count stays 0.
+    for sec in range(0, 300, 10):
+        await tick(NOW + timedelta(seconds=sec))
+    assert coord.runtime_state.heater_discrepancy_count == 0
+    assert coord.runtime_state.heater_quarantined is False
+
+    # Sample 1 arrives at t=300s (1 W). Ticks 300..590s must count it once and keep count=1
+    # even after sample age exceeds 120s (at t=430s..590s).
+    set_state("sensor.water_power", "1.0", NOW + timedelta(seconds=300))
+    for sec in range(300, 600, 10):
+        if sec == 350:
+            # Out-of-order older timestamp must be ignored without losing count.
+            set_state("sensor.water_power", "1.0", NOW + timedelta(seconds=250))
+        elif sec == 460:
+            # Brief unavailability between 5-min reports must not lose accumulated count.
+            set_state("sensor.water_power", "unavailable", NOW + timedelta(seconds=460))
+        await tick(NOW + timedelta(seconds=sec))
+        assert coord.runtime_state.heater_discrepancy_count == 1
+        assert coord.runtime_state.heater_quarantined is False
+
+    # Sample 2 arrives at t=600s (1 W). Ticks 600..890s keep count=2.
+    set_state("sensor.water_power", "1.0", NOW + timedelta(seconds=600))
+    for sec in range(600, 900, 10):
+        await tick(NOW + timedelta(seconds=sec))
+        assert coord.runtime_state.heater_discrepancy_count == 2
+        assert coord.runtime_state.heater_quarantined is False
+
+    # Sample 3 arrives at t=900s (1 W) -> cold heater with 3 distinct samples quarantines & alerts.
+    set_state("sensor.water_power", "1.0", NOW + timedelta(seconds=900))
+    await tick(NOW + timedelta(seconds=900))
+    assert coord.runtime_state.heater_discrepancy_count == 3
+    assert coord.runtime_state.heater_quarantined is True
+    assert any(
+        e["type"] == "quarantine" and e["target"] == "heater" for e in coord.blackbox
+    )
+
+
+async def test_heater_1020w_active_heating_then_1w_thermostat_cutoff_no_quarantine(
+    make_coordinator, monkeypatch
+):
+    """1 W before heating, then 1020 W heating, then 1 W mechanical cut-off must not quarantine."""
+    from custom_components.hass_solar_orchestrator.const import (
+        CONF_HEATER_POWER_ENTITY,
+        CONF_HEATER_TEMP_ENTITY,
+    )
+
+    clock = [NOW]
+    monkeypatch.setattr(integration.dt_util, "utcnow", lambda: clock[0])
+
+    coord, _ = make_coordinator()
+    coord.entry.data[CONF_HEATER_POWER_ENTITY] = "sensor.water_power"
+    coord.entry.data[CONF_HEATER_TEMP_ENTITY] = "sensor.water"
+    coord.runtime_state.started_at = NOW - timedelta(minutes=10)
+    coord.runtime_state.heater_solar_owned = True
+    coord.runtime_state.heater_last_changed_at = NOW
+    coord._expected_heater_on = True
+
+    states: dict[str, SimpleNamespace] = {}
+    coord.hass.states.get.side_effect = states.get
+
+    def set_state(entity: str, value: str, ts: datetime, unit: str = "W") -> None:
+        states[entity] = SimpleNamespace(
+            state=value,
+            attributes={"unit_of_measurement": unit},
+            last_reported=ts,
+        )
+
+    set_state("switch.water", "on", NOW, "")
+
+    async def step(sec: int, power_w: str | None = None) -> None:
+        at = NOW + timedelta(seconds=sec)
+        clock[0] = at
+        set_state("sensor.grid", "-2000", at)
+        set_state("sensor.solar", "2.5", at, "kW")
+        set_state("sensor.water", "30.0", at, "°C")
+        if power_w is not None:
+            set_state("sensor.water_power", power_w, at)
+        await coord._async_update_data()
+
+    # Report 1: 1 W -> count=1
+    await step(300, "1.0")
+    assert coord.runtime_state.heater_discrepancy_count == 1
+
+    # Report 2: 1020 W -> resets count=0 and marks heater_seen_active_draw
+    await step(600, "1020.0")
+    assert coord.runtime_state.heater_discrepancy_count == 0
+    assert coord.runtime_state.heater_seen_active_draw is True
+
+    # Mechanical thermostat cuts back to 1 W for multiple 5-min reports: never quarantines
+    for sec in (900, 1200, 1500):
+        await step(sec, "1.0")
+        assert coord.runtime_state.heater_discrepancy_count == 0
+        assert coord.runtime_state.heater_quarantined is False
+
+
+@pytest.mark.parametrize("mode", ["cutoff", "comfort_target"])
+async def test_heater_5min_respects_thermostat_idle_when_hot_or_target_met(
+    make_coordinator, monkeypatch, mode
+):
+    """Hot water near cut-off or met comfort target stays thermostat_idle across 5-min reports."""
+    from custom_components.hass_solar_orchestrator.const import (
+        CONF_HEATER_POWER_ENTITY,
+        CONF_HEATER_TEMP_ENTITY,
+    )
+
+    clock = [NOW]
+    monkeypatch.setattr(integration.dt_util, "utcnow", lambda: clock[0])
+
+    coord, _ = make_coordinator()
+    coord.entry.data[CONF_HEATER_POWER_ENTITY] = "sensor.water_power"
+    coord.entry.data[CONF_HEATER_TEMP_ENTITY] = "sensor.water"
+    coord._heater.model.max_c = 48.4
+    coord.runtime_state.started_at = NOW - timedelta(minutes=10)
+    coord.runtime_state.heater_last_changed_at = NOW
+    coord._expected_heater_on = True
+    if mode == "comfort_target":
+        coord.runtime_state.heater_comfort_owned = True
+        coord.heater_plan = SimpleNamespace(
+            next_window=lambda: SimpleNamespace(at=NOW + timedelta(hours=1), target_c=45.0),
+        )
+        temp_str = "45.5"
+    else:
+        coord.runtime_state.heater_solar_owned = True
+        coord.heater_plan = None
+        temp_str = "47.3"
+
+    states: dict[str, SimpleNamespace] = {}
+    coord.hass.states.get.side_effect = states.get
+
+    def set_state(entity: str, value: str, ts: datetime, unit: str = "W") -> None:
+        states[entity] = SimpleNamespace(
+            state=value,
+            attributes={"unit_of_measurement": unit},
+            last_reported=ts,
+        )
+
+    set_state("switch.water", "on", NOW, "")
+
+    for idx in range(1, 5):
+        report_t = NOW + timedelta(minutes=5 * idx)
+        set_state("sensor.water_power", "1.0", report_t)
+        for offset_s in (0, 60, 150, 240):
+            at = report_t + timedelta(seconds=offset_s)
+            clock[0] = at
+            set_state("sensor.grid", "-2000", at)
+            set_state("sensor.solar", "2.5", at, "kW")
+            set_state("sensor.water", temp_str, at, "°C")
+            coord._check_w_return_and_external(coord._build_snapshot())
+
+    assert coord.runtime_state.heater_quarantined is False
+    assert coord.runtime_state.heater_discrepancy_count == 0
+    assert coord.runtime_state.heater_thermostat_idle is True
+
+
+async def test_heater_discrepancy_resets_on_cycle_change_and_clear_quarantine(
+    make_coordinator, monkeypatch
+):
+    """Discrepancy counter and sample tracking reset on cycle change and clear_quarantine."""
+    from dataclasses import replace
+
+    from custom_components.hass_solar_orchestrator.const import CONF_HEATER_TEMP_ENTITY
+
+    clock = [NOW]
+    monkeypatch.setattr(integration.dt_util, "utcnow", lambda: clock[0])
+
+    coord, report = make_coordinator()
+    coord.entry.data[CONF_HEATER_TEMP_ENTITY] = "sensor.water"
+    report("sensor.water", "22.0", "°C")
+    report("switch.water", "on")
+    coord._expected_heater_on = True
+    coord.runtime_state.heater_last_changed_at = NOW - timedelta(seconds=60)
+
+    # 2 bad samples in cycle 1
+    for step_s in (0, 300):
+        snap = replace(
+            coord._build_snapshot(),
+            now=NOW + timedelta(seconds=step_s),
+            heater_power_w=1.0,
+            heater_power_sample_time=NOW + timedelta(seconds=step_s),
+        )
+        coord._check_w_return_and_external(snap)
+    assert coord.runtime_state.heater_discrepancy_count == 2
+
+    # Cycle ends (OFF), then starts anew (ON with new heater_last_changed_at)
+    report("switch.water", "off")
+    coord._expected_heater_on = False
+    coord.runtime_state.heater_last_changed_at = NOW + timedelta(seconds=400)
+    coord._check_w_return_and_external(
+        replace(coord._build_snapshot(), now=NOW + timedelta(seconds=410))
+    )
+    assert coord.runtime_state.heater_discrepancy_count == 0
+
+    report("switch.water", "on")
+    coord._expected_heater_on = True
+    coord.runtime_state.heater_last_changed_at = NOW + timedelta(seconds=500)
+    # 1st sample of cycle 2 -> count=1 (no carryover from cycle 1)
+    coord._check_w_return_and_external(
+        replace(
+            coord._build_snapshot(),
+            now=NOW + timedelta(seconds=600),
+            heater_power_w=1.0,
+            heater_power_sample_time=NOW + timedelta(seconds=600),
+        )
+    )
+    assert coord.runtime_state.heater_discrepancy_count == 1
+    assert coord.runtime_state.heater_quarantined is False
+
+    # Also reset when heater_last_changed_at jumps directly without an intervening OFF tick
+    coord.runtime_state.heater_last_changed_at = NOW + timedelta(seconds=700)
+    coord._check_w_return_and_external(
+        replace(
+            coord._build_snapshot(),
+            now=NOW + timedelta(seconds=750),
+            heater_power_w=1.0,
+            heater_power_sample_time=NOW + timedelta(seconds=750),
+        )
+    )
+    assert coord.runtime_state.heater_discrepancy_count == 1
+
+    # Reach quarantine with 2 more distinct samples
+    for step_s in (1050, 1350):
+        coord._check_w_return_and_external(
+            replace(
+                coord._build_snapshot(),
+                now=NOW + timedelta(seconds=step_s),
+                heater_power_w=1.0,
+                heater_power_sample_time=NOW + timedelta(seconds=step_s),
+            )
+        )
+    assert coord.runtime_state.heater_quarantined is True
+
+    # Clear quarantine: resets flag and counter, and does not recount the triggering sample
+    clock[0] = NOW + timedelta(seconds=1360)
+    await coord.async_clear_quarantine("heater")
+    assert coord.runtime_state.heater_quarantined is False
+    assert coord.runtime_state.heater_discrepancy_count == 0
+
+    coord._check_w_return_and_external(
+        replace(
+            coord._build_snapshot(),
+            now=NOW + timedelta(seconds=1360),
+            heater_power_w=1.0,
+            heater_power_sample_time=NOW + timedelta(seconds=1350),
+        )
+    )
+    assert coord.runtime_state.heater_discrepancy_count == 0
+
+    # Needs 3 new strictly newer samples after clearing to quarantine again
+    for expected_count, step_s in enumerate((1650, 1950, 2250), start=1):
+        coord._check_w_return_and_external(
+            replace(
+                coord._build_snapshot(),
+                now=NOW + timedelta(seconds=step_s),
+                heater_power_w=1.0,
+                heater_power_sample_time=NOW + timedelta(seconds=step_s),
+            )
+        )
+        assert coord.runtime_state.heater_discrepancy_count == expected_count
+    assert coord.runtime_state.heater_quarantined is True
+
+
+async def test_pool_optional_power_sensor_w_return_dedup_and_quarantine(
+    make_coordinator, monkeypatch
+):
+    """Pool pump with optional power sensor applies the same sample dedup & resets."""
+    from dataclasses import replace
+
+    from custom_components.hass_solar_orchestrator.const import (
+        CONF_POOL_POWER_ENTITY,
+        CONF_POOL_SWITCH_ENTITY,
+    )
+
+    clock = [NOW]
+    monkeypatch.setattr(integration.dt_util, "utcnow", lambda: clock[0])
+
+    coord, _ = make_coordinator()
+    coord.entry.data[CONF_POOL_SWITCH_ENTITY] = "switch.pool"
+    coord.config.load_modes["pool"] = "active"
+
+    states: dict[str, SimpleNamespace] = {}
+    coord.hass.states.get.side_effect = states.get
+
+    def set_state(entity: str, value: str, ts: datetime, unit: str = "W") -> None:
+        states[entity] = SimpleNamespace(
+            state=value,
+            attributes={"unit_of_measurement": unit},
+            last_reported=ts,
+        )
+
+    set_state("switch.pool", "on", NOW, "")
+    coord._expected_pool_on = True
+    coord.runtime_state.pool_last_changed_at = NOW
+
+    # 1. Without optional pool_power_entity configured, never quarantines.
+    for sec in (60, 300, 600, 900):
+        coord._check_w_return_and_external(
+            replace(coord._build_snapshot(), now=NOW + timedelta(seconds=sec))
+        )
+    assert coord.runtime_state.pool_quarantined is False
+    assert coord.runtime_state.pool_discrepancy_count == 0
+
+    # 2. With optional pool_power_entity reporting every 5 min and 10s ticks:
+    coord.entry.data[CONF_POOL_POWER_ENTITY] = "sensor.pool_power"
+    # Pre-order sample is ignored
+    set_state("sensor.pool_power", "1.0", NOW - timedelta(seconds=60))
+    coord._check_w_return_and_external(
+        replace(coord._build_snapshot(), now=NOW + timedelta(seconds=60))
+    )
+    assert coord.runtime_state.pool_discrepancy_count == 0
+
+    # Sample 1 at t=300s counted once and preserved through stale gap until t=590s
+    set_state("sensor.pool_power", "1.0", NOW + timedelta(seconds=300))
+    for sec in (300, 310, 320, 450, 590):
+        coord._check_w_return_and_external(
+            replace(coord._build_snapshot(), now=NOW + timedelta(seconds=sec))
+        )
+        assert coord.runtime_state.pool_discrepancy_count == 1
+        assert coord.runtime_state.pool_quarantined is False
+
+    # Out-of-order sample ignored without resetting count
+    set_state("sensor.pool_power", "1.0", NOW + timedelta(seconds=250))
+    coord._check_w_return_and_external(
+        replace(coord._build_snapshot(), now=NOW + timedelta(seconds=595))
+    )
+    assert coord.runtime_state.pool_discrepancy_count == 1
+
+    # Fresh active draw (250 W) resets discrepancy counter
+    set_state("sensor.pool_power", "250.0", NOW + timedelta(seconds=600))
+    coord._check_w_return_and_external(
+        replace(coord._build_snapshot(), now=NOW + timedelta(seconds=600))
+    )
+    assert coord.runtime_state.pool_discrepancy_count == 0
+
+    # 3 distinct fresh increasing <20 W samples -> pool quarantine
+    for expected_count, sec in enumerate((900, 1200, 1500), start=1):
+        set_state("sensor.pool_power", "1.0", NOW + timedelta(seconds=sec))
+        coord._check_w_return_and_external(
+            replace(coord._build_snapshot(), now=NOW + timedelta(seconds=sec))
+        )
+        assert coord.runtime_state.pool_discrepancy_count == expected_count
+    assert coord.runtime_state.pool_quarantined is True
+
+    # Clear quarantine resets flag & count and ignores the triggering sample
+    await coord.async_clear_quarantine("pool")
+    assert coord.runtime_state.pool_quarantined is False
+    assert coord.runtime_state.pool_discrepancy_count == 0
+    coord._check_w_return_and_external(
+        replace(coord._build_snapshot(), now=NOW + timedelta(seconds=1510))
+    )
+    assert coord.runtime_state.pool_discrepancy_count == 0

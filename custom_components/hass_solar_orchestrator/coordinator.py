@@ -403,6 +403,10 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
         self._expected_ev_paused: bool | None = None
         self._expected_heater_on: bool | None = None
         self._expected_pool_on: bool | None = None
+        self._heater_last_discrepancy_sample_at: datetime | None = None
+        self._heater_discrepancy_cycle_at: datetime | None = None
+        self._pool_last_discrepancy_sample_at: datetime | None = None
+        self._pool_discrepancy_cycle_at: datetime | None = None
         self._last_ev_pause_alert_ids: frozenset[str] = frozenset()
         self._weather_cache: list[dict[str, Any]] = []
         self._weather_cache_at: datetime | None = None
@@ -730,6 +734,10 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
         self._expected_pool_on = (
             raw.get("expected_pool_on") if isinstance(raw.get("expected_pool_on"), bool) else None
         )
+        self._heater_last_discrepancy_sample_at = None
+        self._heater_discrepancy_cycle_at = self.runtime_state.heater_last_changed_at
+        self._pool_last_discrepancy_sample_at = None
+        self._pool_discrepancy_cycle_at = self.runtime_state.pool_last_changed_at
         self._heater = HeaterLearner.from_dict(raw.get("heater_learner"))
         base_load = raw.get("planner_base_load_w")
         if isinstance(base_load, dict):
@@ -1146,6 +1154,104 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
         self._last_snapshot = snap
         return snap
 
+    def _reset_load_discrepancy(self, load_id: str, *, clear_sample: bool = True) -> None:
+        """Reset W-return discrepancy tracking for a load on cycle change or clear."""
+        if load_id == "heater":
+            self.runtime_state.heater_discrepancy_count = 0
+            self._heater_discrepancy_cycle_at = None
+            if clear_sample:
+                self._heater_last_discrepancy_sample_at = None
+        elif load_id == "pool":
+            self.runtime_state.pool_discrepancy_count = 0
+            self._pool_discrepancy_cycle_at = None
+            if clear_sample:
+                self._pool_last_discrepancy_sample_at = None
+
+    def _handle_heater_low_power(self, snapshot: EnergySnapshot, now: datetime) -> bool:
+        """Return True if low heater draw is explained by thermostat cut-off or met target."""
+        window = self.heater_plan.next_window() if self.heater_plan else None
+        temp_fresh = snapshot.heater_temp_c is not None and self._heater_temp_fresh(now)
+        at_cutoff = (
+            temp_fresh
+            and snapshot.heater_temp_c is not None
+            and snapshot.heater_temp_c >= self._heater.model.max_c - HEATER_CUTOFF_IDLE_MARGIN_C
+        )
+        comfort_met = (
+            temp_fresh
+            and snapshot.heater_temp_c is not None
+            and self.runtime_state.heater_comfort_owned
+            and window is not None
+            and now < window.at
+            and snapshot.heater_temp_c >= window.target_c
+        )
+        if at_cutoff or comfort_met:
+            # The target is already met. A mechanical thermostat can refuse
+            # to draw immediately, even though the relay is working.
+            self.runtime_state.heater_thermostat_idle = True
+            self.runtime_state.heater_discrepancy_count = 0
+            return True
+        return False
+
+    def _step_load_w_return(
+        self,
+        *,
+        load_id: str,
+        now: datetime,
+        power_w: float | None,
+        sample_time: datetime | None,
+        last_changed_at: datetime | None,
+        quarantined: bool,
+        skip_reason_active: bool,
+        quarantine_msg: str,
+        on_low_power: Callable[[], bool] | None = None,
+    ) -> None:
+        """Count up to 3 fresh, post-order, strictly increasing W-return discrepancy samples."""
+        cycle_attr = f"_{load_id}_discrepancy_cycle_at"
+        last_sample_attr = f"_{load_id}_last_discrepancy_sample_at"
+        count_attr = f"{load_id}_discrepancy_count"
+        quarantined_attr = f"{load_id}_quarantined"
+
+        prev_cycle_at: datetime | None = getattr(self, cycle_attr)
+        if last_changed_at is None:
+            if prev_cycle_at is not None:
+                self._reset_load_discrepancy(load_id, clear_sample=True)
+            return
+        if prev_cycle_at is not None and last_changed_at != prev_cycle_at:
+            self._reset_load_discrepancy(load_id, clear_sample=True)
+        setattr(self, cycle_attr, last_changed_at)
+
+        if quarantined:
+            return
+        if skip_reason_active:
+            setattr(self.runtime_state, count_attr, 0)
+            return
+        if (now - last_changed_at).total_seconds() < 30.0:
+            return
+        if power_w is None or sample_time is None:
+            return
+        sample_age_s = (now - sample_time).total_seconds()
+        if sample_age_s < 0.0 or sample_age_s > 120.0:
+            return
+        if sample_time < last_changed_at:
+            return
+        last_sample_at: datetime | None = getattr(self, last_sample_attr)
+        if last_sample_at is not None and sample_time <= last_sample_at:
+            return
+
+        setattr(self, last_sample_attr, sample_time)
+        if power_w >= 20.0:
+            setattr(self.runtime_state, count_attr, 0)
+            return
+        if on_low_power is not None and on_low_power():
+            return
+        count = int(getattr(self.runtime_state, count_attr)) + 1
+        setattr(self.runtime_state, count_attr, count)
+        if count >= 3:
+            setattr(self.runtime_state, quarantined_attr, True)
+            if load_id == "heater":
+                self._hourly_plan_at = None
+            self._record_blackbox("quarantine", quarantine_msg, target=load_id)
+
     def _check_w_return_and_external(self, snapshot: EnergySnapshot) -> None:
         """Verify W-return feedback & detect external manual changes (M18/M19)."""
         now = snapshot.now
@@ -1178,101 +1284,74 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
                     "Cambio externo detectado en pausa VE: control VE pausado 30 min",
                     target="ev",
                 )
-        if self._expected_heater_on is not None and self._read_str(
-            self.entry.data.get(CONF_HEATER_SWITCH_ENTITY)
-        ) in ("on", "off"):
+        heater_switch_state = self._read_str(self.entry.data.get(CONF_HEATER_SWITCH_ENTITY))
+        if self._expected_heater_on is None:
+            self._reset_load_discrepancy("heater", clear_sample=True)
+        elif heater_switch_state in ("on", "off"):
             if snapshot.heater_on != self._expected_heater_on:
                 self.runtime_state.heater_external_override_until = now + timedelta(
                     minutes=DEFAULT_EXTERNAL_OVERRIDE_MINUTES
                 )
                 self._expected_heater_on = None
                 self.runtime_state.heater_solar_owned = False
+                self._reset_load_discrepancy("heater", clear_sample=True)
                 self._record_blackbox(
                     "external_override",
                     "Cambio externo detectado en Termo: control pausado 30 min",
                     target="heater",
                 )
-            elif (
-                not self.runtime_state.heater_thermostat_idle
-                and not self.runtime_state.heater_seen_active_draw
-                and not self.runtime_state.heater_quarantined
-                and snapshot.heater_power_sample_time is not None
-                and 0 <= (now - snapshot.heater_power_sample_time).total_seconds() <= 120
-                and snapshot.heater_on
-                and snapshot.heater_power_w is not None
-                and snapshot.heater_power_w < 20.0
-                and self.runtime_state.heater_last_changed_at is not None
-                and snapshot.heater_power_sample_time >= self.runtime_state.heater_last_changed_at
-                and (now - self.runtime_state.heater_last_changed_at).total_seconds() >= 30.0
-            ):
-                window = self.heater_plan.next_window() if self.heater_plan else None
-                temp_fresh = snapshot.heater_temp_c is not None and self._heater_temp_fresh(now)
-                at_cutoff = (
-                    temp_fresh
-                    and snapshot.heater_temp_c
-                    >= self._heater.model.max_c - HEATER_CUTOFF_IDLE_MARGIN_C
-                )
-                comfort_met = (
-                    temp_fresh
-                    and self.runtime_state.heater_comfort_owned
-                    and window is not None
-                    and now < window.at
-                    and snapshot.heater_temp_c >= window.target_c
-                )
-                if at_cutoff or comfort_met:
-                    # The target is already met. A mechanical thermostat can refuse
-                    # to draw immediately, even though the relay is working.
-                    self.runtime_state.heater_thermostat_idle = True
-                    self.runtime_state.heater_discrepancy_count = 0
-                else:
-                    self.runtime_state.heater_discrepancy_count += 1
-                    if self.runtime_state.heater_discrepancy_count >= 3:
-                        self.runtime_state.heater_quarantined = True
-                        self._hourly_plan_at = None
-                        self._record_blackbox(
-                            "quarantine",
-                            "Termo en cuarentena: ON sin consumo real en W",
-                            target="heater",
-                        )
+            elif not self._expected_heater_on:
+                self._reset_load_discrepancy("heater", clear_sample=True)
             else:
-                self.runtime_state.heater_discrepancy_count = 0
+                self._step_load_w_return(
+                    load_id="heater",
+                    now=now,
+                    power_w=snapshot.heater_power_w,
+                    sample_time=snapshot.heater_power_sample_time,
+                    last_changed_at=self.runtime_state.heater_last_changed_at,
+                    quarantined=self.runtime_state.heater_quarantined,
+                    skip_reason_active=(
+                        self.runtime_state.heater_thermostat_idle
+                        or self.runtime_state.heater_seen_active_draw
+                    ),
+                    quarantine_msg="Termo en cuarentena: ON sin consumo real en W",
+                    on_low_power=lambda: self._handle_heater_low_power(snapshot, now),
+                )
 
         pool_in_season = is_pool_in_season(snapshot.calendar_time, self.config)
         if not pool_in_season:
             if self._expected_pool_on is not None and not snapshot.pool_on:
                 self._expected_pool_on = None
-        elif self._expected_pool_on is not None and self._read_str(
-            self.entry.data.get(CONF_POOL_SWITCH_ENTITY)
-        ) in ("on", "off"):
+            self._reset_load_discrepancy("pool", clear_sample=True)
+        elif self._expected_pool_on is None:
+            self._reset_load_discrepancy("pool", clear_sample=True)
+        elif self._read_str(self.entry.data.get(CONF_POOL_SWITCH_ENTITY)) in ("on", "off"):
             if snapshot.pool_on != self._expected_pool_on:
                 self.runtime_state.pool_external_override_until = now + timedelta(
                     minutes=DEFAULT_EXTERNAL_OVERRIDE_MINUTES
                 )
                 self._expected_pool_on = None
                 self.runtime_state.pool_solar_owned = False
+                self._reset_load_discrepancy("pool", clear_sample=True)
                 self._record_blackbox(
                     "external_override",
                     "Cambio externo detectado en Depuradora: control pausado 30 min",
                     target="pool",
                 )
-            elif (
-                snapshot.pool_on
-                and not self.runtime_state.pool_quarantined
-                and snapshot.pool_power_w is not None
-                and snapshot.pool_power_w < 20.0
-                and self.runtime_state.pool_last_changed_at is not None
-                and (now - self.runtime_state.pool_last_changed_at).total_seconds() >= 30.0
-            ):
-                self.runtime_state.pool_discrepancy_count += 1
-                if self.runtime_state.pool_discrepancy_count >= 3:
-                    self.runtime_state.pool_quarantined = True
-                    self._record_blackbox(
-                        "quarantine",
-                        "Depuradora en cuarentena: ON sin consumo real en W",
-                        target="pool",
-                    )
+            elif not self._expected_pool_on:
+                self._reset_load_discrepancy("pool", clear_sample=True)
             else:
-                self.runtime_state.pool_discrepancy_count = 0
+                _, pool_pwr_ts = self._read_float_w(self.entry.data.get(CONF_POOL_POWER_ENTITY))
+                self._step_load_w_return(
+                    load_id="pool",
+                    now=now,
+                    power_w=snapshot.pool_power_w,
+                    sample_time=pool_pwr_ts,
+                    last_changed_at=self.runtime_state.pool_last_changed_at,
+                    quarantined=self.runtime_state.pool_quarantined,
+                    skip_reason_active=False,
+                    quarantine_msg="Depuradora en cuarentena: ON sin consumo real en W",
+                )
 
     def _validate_target_entity(self, entity_id: str | None) -> None:
         """Enforce immutable anti-cut Denylist before any physical call."""
@@ -2864,20 +2943,221 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
         Fail-safe: no directive (so no grid heating) without a fresh plan AND a fresh
         water temperature — a frozen sensor must never keep the heater on.
         """
+
+        def _reset_live_margin() -> EnergySnapshot:
+            self._heater_live_margin_since = None
+            self._heater_live_margin_active = False
+            return snapshot
+
         plan = self.heater_plan
         if (
             plan is None
             or not self.config.heater_comfort_enabled
+            or not isinstance(plan.generated_at, datetime)
+            or plan.generated_at.tzinfo is None
+            or snapshot.now < plan.generated_at
             or snapshot.now - plan.generated_at > timedelta(minutes=20)
             or not self._heater_temp_fresh(snapshot.now)
         ):
-            return snapshot
+            return _reset_live_margin()
         local_now = snapshot.now.astimezone(dt_util.get_default_time_zone())
-        if not plan.grid_heat_now(local_now):
+        if plan.grid_heat_now(local_now):
+            _reset_live_margin()
+            # Stop temperature: the highest need still ahead (e.g. 45 °C for sport days).
+            needs = [w.target_c for w in plan.windows] or [self.config.heater_comfort_temp_c]
+            target = min(max(needs) + COMFORT_MARGIN_C, self._heater.model.max_c - 0.3)
+            return replace(snapshot, heater_comfort_heat_now=True, heater_comfort_target_c=target)
+
+        # Opportunistic live-margin backup: only in the last hour before an unmet comfort
+        # window, conditioned on engine/safety protections and sustained electrical margin.
+        unmet_last_hour = [
+            w
+            for w in plan.windows
+            if not w.met
+            and isinstance(w.at, datetime)
+            and w.at.tzinfo is not None
+            and timedelta(0) < (w.at - local_now) <= timedelta(hours=1)
+        ]
+        if not unmet_last_hour:
+            return _reset_live_margin()
+        window = min(unmet_last_hour, key=lambda w: w.at)
+        target = min(window.target_c, self._heater.model.max_c - 0.3)
+        if (
+            snapshot.heater_temp_c is None
+            or not math.isfinite(snapshot.heater_temp_c)
+            or not math.isfinite(target)
+            or snapshot.heater_temp_c >= target
+        ):
+            return _reset_live_margin()
+
+        cfg = self.config
+        state = self.runtime_state
+        now = snapshot.now
+        manual_override = cfg.heater_override in ("on", "off") and (
+            cfg.heater_override_until is None or now < cfg.heater_override_until
+        )
+        if (
+            not cfg.heater_enabled
+            or state.heater_quarantined
+            or "heater" in cfg.blocked_loads
+            or cfg.mode
+            in (OperatingMode.PAUSED, OperatingMode.MANUAL_TOTAL, OperatingMode.HOUSE_PRIORITY)
+            or manual_override
+            or (cfg.vacation_until is not None and now < cfg.vacation_until)
+            or (
+                state.heater_external_override_until is not None
+                and now < state.heater_external_override_until
+            )
+            or (
+                state.heater_comfort_lockout_until is not None
+                and now < state.heater_comfort_lockout_until
+            )
+            or (state.aux_safe_rearm_until is not None and now < state.aux_safe_rearm_until)
+            or state.handoff_waiting_for_off is not None
+            or not snapshot.heater_switch_available
+            or state.heater_thermostat_idle
+        ):
+            return _reset_live_margin()
+
+        stale_s = float(cfg.stale_timeout_seconds)
+        if (
+            snapshot.critical_sensor_invalid
+            or snapshot.telemetry_source != TelemetrySource.MODBUS
+            or snapshot.grid_power_w is None
+            or not math.isfinite(snapshot.grid_power_w)
+            or snapshot.solar_power_w is None
+            or not math.isfinite(snapshot.solar_power_w)
+            or snapshot.local_sample_time is None
+            or not (0.0 <= (now - snapshot.local_sample_time).total_seconds() <= stale_s)
+            or (
+                snapshot.solar_sample_time is not None
+                and not (0.0 <= (now - snapshot.solar_sample_time).total_seconds() <= stale_s)
+            )
+            or snapshot.sungrow_emergency
+            or snapshot.battery_sensor_invalid
+        ):
+            return _reset_live_margin()
+
+        has_battery = (
+            snapshot.battery_configured
+            or snapshot.battery_power_w is not None
+            or snapshot.battery_soc is not None
+            or snapshot.battery_sample_time is not None
+            or snapshot.battery_soc_sample_time is not None
+        )
+        bat_discharge_w = 0.0
+        if has_battery:
+            bat_soc_ts = snapshot.battery_soc_sample_time or snapshot.battery_sample_time
+            if (
+                snapshot.battery_power_w is None
+                or not math.isfinite(snapshot.battery_power_w)
+                or (
+                    snapshot.battery_sample_time is not None
+                    and not (0.0 <= (now - snapshot.battery_sample_time).total_seconds() <= stale_s)
+                )
+                or snapshot.battery_soc is None
+                or not math.isfinite(snapshot.battery_soc)
+                or (
+                    bat_soc_ts is not None
+                    and not (0.0 <= (now - bat_soc_ts).total_seconds() <= stale_s)
+                )
+            ):
+                return _reset_live_margin()
+            bat_w = snapshot.battery_power_w
+            bat_discharge_w = max(0.0, bat_w)
+            bat_grid_charge_w = (
+                min(-bat_w, snapshot.grid_power_w)
+                if (bat_w < 0.0 and snapshot.grid_power_w > 0.0)
+                else 0.0
+            )
+            if bat_discharge_w > 0.0 or bat_grid_charge_w >= 500.0:
+                return _reset_live_margin()
+
+        if (
+            not math.isfinite(cfg.contracted_power_w)
+            or cfg.contracted_power_w <= 0.0
+            or not math.isfinite(cfg.icp_margin_w)
+            or cfg.icp_margin_w < 0.0
+            or not math.isfinite(cfg.heater_nominal_w)
+            or cfg.heater_nominal_w <= 0.0
+            or not math.isfinite(self._heater.model.power_w)
+            or self._heater.model.power_w <= 0.0
+        ):
+            return _reset_live_margin()
+
+        limit_w = cfg.contracted_power_w - cfg.icp_margin_w
+        if limit_w <= 0.0:
+            return _reset_live_margin()
+
+        heater_required_w = max(cfg.heater_nominal_w, self._heater.model.power_w)
+        grid_import_w = max(0.0, snapshot.grid_power_w)
+
+        settling_active = state.settling_until is not None and now < state.settling_until
+        reserved_w = max(0.0, state.virtual_reserved_w) if settling_active else 0.0
+        if (
+            settling_active
+            and snapshot.heater_on
+            and state.heater_comfort_owned
+            and state.heater_last_changed_at is not None
+            and 0.0
+            <= (now - state.heater_last_changed_at).total_seconds()
+            <= cfg.settling_lock_seconds
+        ):
+            reserved_w = max(0.0, reserved_w - cfg.heater_nominal_w)
+
+        if snapshot.heater_on:
+            measured_w = (
+                max(0.0, snapshot.heater_power_w)
+                if (snapshot.heater_power_w is not None and math.isfinite(snapshot.heater_power_w))
+                else heater_required_w
+            )
+            additional_heater_w = (
+                0.0 if measured_w >= 500.0 else max(0.0, heater_required_w - measured_w)
+            )
+        else:
+            additional_heater_w = heater_required_w
+
+        projected_import_w = grid_import_w + bat_discharge_w + reserved_w + additional_heater_w
+
+        already_active = bool(
+            getattr(self, "_heater_live_margin_active", False)
+            or (state.heater_comfort_owned and snapshot.heater_on)
+        )
+        if already_active:
+            if projected_import_w <= limit_w:
+                self._heater_live_margin_active = True
+                if not isinstance(getattr(self, "_heater_live_margin_since", None), datetime):
+                    self._heater_live_margin_since = now
+                return replace(
+                    snapshot,
+                    heater_comfort_heat_now=True,
+                    heater_comfort_target_c=target,
+                )
+            return _reset_live_margin()
+
+        if (
+            not snapshot.heater_on
+            and state.heater_last_changed_at is not None
+            and 0.0
+            <= (now - state.heater_last_changed_at).total_seconds()
+            < cfg.heater_min_off_seconds
+        ):
+            return _reset_live_margin()
+
+        start_buffer_w = 100.0
+        if projected_import_w + start_buffer_w > limit_w:
+            return _reset_live_margin()
+
+        since = getattr(self, "_heater_live_margin_since", None)
+        if not isinstance(since, datetime) or now < since:
+            self._heater_live_margin_since = now
+            self._heater_live_margin_active = False
             return snapshot
-        # Stop temperature: the highest need still ahead (e.g. 45 °C for sport days).
-        needs = [w.target_c for w in plan.windows] or [self.config.heater_comfort_temp_c]
-        target = min(max(needs) + COMFORT_MARGIN_C, self._heater.model.max_c - 0.3)
+        if (now - since).total_seconds() < 60.0:
+            self._heater_live_margin_active = False
+            return snapshot
+
+        self._heater_live_margin_active = True
         return replace(snapshot, heater_comfort_heat_now=True, heater_comfort_target_c=target)
 
     def get_heater_plan_payload(self) -> dict[str, Any]:
