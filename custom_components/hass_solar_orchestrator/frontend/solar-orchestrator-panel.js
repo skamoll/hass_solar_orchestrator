@@ -770,6 +770,23 @@ class SolarOrchestratorPanel extends HTMLElement {
               </div>
               <div class="hp-kpis" id="hw-kpis"></div>
             </div>
+            <div id="hw-acs" style="margin-top:12px;padding-top:10px;border-top:1px solid rgba(128,128,128,0.2)" hidden>
+              <div class="row" style="justify-content:flex-start;gap:6px">
+                <strong style="font-size:13px">💧 Agua caliente observada</strong>
+                <span class="pill shadow" id="hw-acs-mode">—</span>
+                <span class="pill" id="hw-acs-conf">—</span>
+              </div>
+              <div class="hp-kpis" id="hw-acs-kpis">
+                <div class="muted">Reserva estimada<strong id="hw-acs-reserve">—</strong></div>
+                <div class="muted">Rango a temp. objetivo<strong id="hw-acs-range">—</strong></div>
+                <div class="muted">Días cubiertos<strong id="hw-acs-days">—</strong></div>
+                <div class="muted">Próxima extracción<strong id="hw-acs-next">—</strong></div>
+                <div class="muted">Riesgo<strong id="hw-acs-risk">—</strong></div>
+                <div class="muted">Calibración<strong id="hw-acs-calib">—</strong></div>
+              </div>
+              <div class="muted" id="hw-acs-note" style="margin-top:6px;font-size:12px;overflow-wrap:anywhere"></div>
+              <div class="hp-warn" id="hw-acs-warn" style="overflow-wrap:anywhere;white-space:pre-line"></div>
+            </div>
             <div class="wk" id="hw-week" title="Pulsa para editar la semana en Home Assistant" hidden></div>
             <div class="muted" id="hw-times" style="margin-top:8px;font-size:12px"></div>
             <div class="muted" id="hw-model" style="margin-top:4px;font-size:12px"></div>
@@ -1421,6 +1438,151 @@ class SolarOrchestratorPanel extends HTMLElement {
     q("hw-warn").innerHTML = warns.map((w) => `⚠️ ${this._esc(w)}`).join("<br>");
     this._renderWeek(hw);
     q("hw-times").textContent = hw?.comfort_times ? `🗓️ Agua caliente (${src}): ${hw.comfort_times}` : "";
+    this._renderAcs(hw);
+  }
+
+  // Passive hot-water (ACS) observation. Text only (textContent); never alters the plan.
+  _renderAcs(hw) {
+    const q = (id) => this.shadowRoot.getElementById(id);
+    const box = q("hw-acs");
+    if (!box) return;
+    const acs = hw && typeof hw.acs === "object" ? hw.acs : null;
+    if (!acs) {
+      box.hidden = true;
+      return;
+    }
+    box.hidden = false;
+    const set = (id, text, cls, title) => {
+      const el = q(id);
+      if (!el) return;
+      el.textContent = text;
+      if (cls !== undefined) el.className = cls;
+      if (title !== undefined) el.title = title;
+    };
+    const num = (v) => (v === null || v === undefined || v === "" || !Number.isFinite(Number(v)) ? null : Number(v));
+    const litres = (v) => (num(v) === null ? "—" : `${Math.round(num(v))} L`);
+    const deg = (v) => (num(v) === null ? "—" : `${num(v).toFixed(0)} °C`);
+    const when = (iso) => {
+      const d = iso ? new Date(iso) : null;
+      if (!d || Number.isNaN(d.getTime())) return "—";
+      const hhmm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+      const today = new Date();
+      const tomorrow = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1);
+      if (d.toDateString() === today.toDateString()) return hhmm;
+      if (d.toDateString() === tomorrow.toDateString()) return `mañana ${hhmm}`;
+      return `${d.getDate()}/${d.getMonth() + 1} ${hhmm}`;
+    };
+
+    const rep = acs.reserve && typeof acs.reserve === "object" ? acs.reserve : {};
+    const ok = rep.status === "ok";
+    const res = ok && rep.reserve && typeof rep.reserve === "object" ? rep.reserve : null;
+    const calib = hw?.learner?.calibration || {};
+    const calibStatus = calib.status || "uncalibrated";
+    const predictions = num(acs.predictions) || 0;
+    const coveredDays = num(acs.covered_days) || 0;
+    const MIN_DAYS = 3; // mirrors acs_demand.MIN_SAMPLE_DAYS
+
+    // Without patterns or with poor coverage no guarantee and no "low" risk is shown.
+    const limits = [];
+    if (predictions === 0) limits.push("sin patrones de consumo detectados");
+    if (coveredDays < MIN_DAYS) limits.push(`${coveredDays} de ${MIN_DAYS} días mínimos con cobertura completa`);
+    if (calibStatus === "uncalibrated" || calibStatus === "insufficient_coverage") limits.push("termo sin calibrar");
+    if (!ok) limits.push("reserva no calculada");
+    else if (rep.confidence === "low") limits.push("confianza baja");
+    const limited = limits.length > 0;
+
+    const observing = acs.mode === "shadow" || rep.observational === true;
+    set("hw-acs-mode", observing ? "🛡️ Observación" : "Observación", "pill shadow");
+    const CONF = { high: ["Confianza alta", "optimal"], medium: ["Confianza media", "warning"], low: ["Confianza baja", "warning"] };
+    let [confLabel, confCls] = ok ? CONF[rep.confidence] || ["Confianza —", ""] : ["Sin estimación", ""];
+    if (ok && limited) [confLabel, confCls] = ["Confianza limitada", ""];
+    set("hw-acs-conf", confLabel, `pill ${confCls}`, Array.isArray(rep.confidence_reasons) ? rep.confidence_reasons.map((r) => String(r).replace(/_/g, " ")).join(", ") : "");
+
+    const STATUS = {
+      unavailable: "No disponible",
+      error: "Error de cálculo",
+      no_data: "Sin temperatura",
+      invalid: "Datos no válidos",
+    };
+    const REASON = {
+      temperature_unknown: "Sin temperatura",
+      invalid_time: "Hora no válida",
+      invalid_target: "Objetivo no válido",
+      model_missing: "Modelo del termo ausente",
+      model_not_finite: "Modelo del termo incompleto",
+      model_non_positive: "Modelo del termo no válido",
+      model_inconsistent: "Modelo del termo incoherente",
+    };
+    const target = num(rep.target_c);
+    if (res) {
+      set("hw-acs-reserve", `≈ ${litres(res.mixed_l)}`, undefined, `Agua mezclada a ${deg(target)} con la temperatura actual (${deg(rep.temp_c)})`);
+      set("hw-acs-range", `${litres(res.mixed_l_low)}–${litres(res.mixed_l_high)} a ${deg(target)}`);
+    } else {
+      set("hw-acs-reserve", REASON[rep.reason] || STATUS[rep.status] || "Desconocida", undefined, rep.error ? String(rep.error) : "");
+      set("hw-acs-range", target === null ? "—" : `— a ${deg(target)}`);
+    }
+
+    set("hw-acs-days", `${coveredDays} (mín. ${MIN_DAYS})`, undefined, "Días completos con caudalímetro sin huecos (mínimo para detectar patrones)");
+
+    const nd = ok && rep.next_draw && typeof rep.next_draw === "object" ? rep.next_draw : null;
+    const fallback = Array.isArray(acs.next_draws) ? acs.next_draws[0] : null;
+    if (nd) {
+      let mark = "";
+      if (!limited) mark = nd.covered ? " · suficiente" : ` · déficit ≈ ${litres(nd.deficit_mixed_l)}`;
+      else if (nd.covered === false) mark = ` · posible déficit ≈ ${litres(nd.deficit_mixed_l)}`;
+      // HA-local ISO, sliced like the rest of the card (browser tz may differ).
+      const s = String(nd.start || "");
+      const day = String(rep.generated_at || "").slice(0, 10);
+      const at = s.length >= 16 ? (day && s.slice(0, 10) !== day ? `mañana ${s.slice(11, 16)}` : s.slice(11, 16)) : when(s);
+      set("hw-acs-next", `${at} · ~${litres(nd.inlet_l)}${mark}`);
+    } else if (fallback) {
+      set("hw-acs-next", `${when(fallback.start)} · ~${litres(fallback.liters)}`);
+    } else {
+      set("hw-acs-next", predictions === 0 ? "Sin patrón aún" : "—");
+    }
+
+    const RISK = { low: ["Bajo", "optimal"], medium: ["Medio", "warning"], high: ["Alto", "critical"] };
+    const risk = ok ? rep.risk : "unknown";
+    const riskEl = q("hw-acs-risk");
+    let riskText;
+    let riskColor = "";
+    if (!limited && RISK[risk]) {
+      riskText = RISK[risk][0];
+      riskColor = risk === "low" ? "#66bb6a" : risk === "medium" ? "#ffa726" : "#ef5350";
+    } else if (limited && (risk === "medium" || risk === "high")) {
+      riskText = `${RISK[risk][0]} (datos limitados)`;
+      riskColor = risk === "medium" ? "#ffa726" : "#ef5350";
+    } else {
+      riskText = "Sin evaluar";
+    }
+    if (riskEl) {
+      riskEl.textContent = riskText;
+      riskEl.style.color = riskColor;
+    }
+
+    const CALIB = {
+      uncalibrated: "Sin calibrar",
+      learning: "Aprendiendo",
+      calibrated: "Calibrado",
+      insufficient_coverage: "Cobertura insuficiente",
+    };
+    const calibTitle = [calib.cap_source ? `origen ${calib.cap_source}` : "", calib.cap_confidence ? `confianza ${calib.cap_confidence}` : ""].filter(Boolean).join(" · ");
+    set("hw-acs-calib", CALIB[calibStatus] || String(calibStatus), undefined, calibTitle);
+
+    const note = [
+      "Estimación pasiva: no modifica el plan ni enciende el termo.",
+      hw?.comfort_times ? `Mandan los horarios vigentes: ${hw.comfort_times}.` : "Sin horarios de agua caliente configurados.",
+    ];
+    if (limited) note.push(`Datos limitados (${limits.join("; ")}): no hay garantías.`);
+    if (acs.episode_open) note.push("Extracción en curso.");
+    set("hw-acs-note", note.join(" "));
+
+    const warns = [];
+    if (acs.flow_fresh === false) warns.push("Caudalímetro sin datos recientes.");
+    if (acs.error) warns.push(`Error del observador: ${acs.error}`);
+    if (!ok && rep.status === "error") warns.push(`Reserva no calculada: ${String(rep.error || "error").replace(/_/g, " ")}`);
+    if (Array.isArray(rep.warnings)) warns.push(...rep.warnings.filter(Boolean).map(String));
+    set("hw-acs-warn", warns.map((w) => `⚠️ ${w}`).join("\n"));
   }
 
   _navigate(path) {

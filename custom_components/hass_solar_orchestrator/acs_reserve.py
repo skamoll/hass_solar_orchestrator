@@ -444,7 +444,8 @@ def reserve_report(
                 conf_medium.append("plan_model_mismatch")
                 break
     if not upcoming:
-        conf_medium.append("no_demand_forecast")
+        # No forecast: an empty draw list says nothing about coverage.
+        conf_severe.append("no_demand_forecast")
     if model.cap_kwh_per_c <= CAP_FLOOR_KWH_PER_C:
         conf_severe.append("capacity_at_floor")
         warnings.append("Capacidad térmica en el mínimo: probable calibración contaminada.")
@@ -473,6 +474,8 @@ def reserve_report(
 
     # ---- per draw
     rows: list[dict[str, Any]] = []
+    raw_after: list[float] = []
+    raw_req: list[float] = []
     prev_end = now_utc
     prev_best_temp = temp
     tot_def_mixed = tot_def_inlet = tot_in = tot_mixed_needed = 0.0
@@ -503,6 +506,8 @@ def reserve_report(
         tot_in += d.liters
         tot_mixed_needed += mixed_needed
         after = s.temp_after if s.temp_after is not None else low
+        raw_after.append(after)
+        raw_req.append(req)
         rows.append(
             {
                 "start": iso(d.start),
@@ -529,9 +534,17 @@ def reserve_report(
         prev_end = d.end
         prev_best_temp = sb.temp_after if sb.temp_after is not None else prev_best_temp
 
+    # Preparation (≠ recovery to target): full-power minutes from the state left by
+    # this draw up to the start temperature the next draw requires.
+    for i, row in enumerate(rows):
+        prep = None
+        if i + 1 < len(rows):
+            prep = nominal.minutes_full_power(raw_after[i], raw_req[i + 1])
+        row["prep_next_full_power_min"] = _r(prep)
+
     # ---- risk
     if not rows:
-        risk = RISK_LOW
+        risk = RISK_UNKNOWN
     elif not rows[0]["covered"]:
         risk = RISK_HIGH
     elif not rows[0]["covered_pessimistic"] or any(not r["covered"] for r in rows[1:]):
@@ -573,6 +586,8 @@ def reserve_report(
         start_local = upcoming[0].start.astimezone(tz)
         mark = "cubierta" if next_draw["covered"] else f"déficit ≈ {next_draw['deficit_mixed_l']} L"
         parts.append(f"próxima {start_local:%H:%M} ~{next_draw['inlet_l']:.0f} L {mark}")
+    else:
+        parts.append("sin previsión de consumo")
     parts.append(f"riesgo {risk}")
     if any_ceiling:
         parts.append("el corte del termostato impide cubrir alguna extracción")
@@ -600,7 +615,8 @@ def reserve_report(
         "next_draw": next_draw,
         "draws": rows,
         "recovery": recovery,
-        "all_draws_viable": all(r["physically_viable"] for r in rows),
+        # Unknown (not True) without forecast draws: all([]) would claim viability.
+        "all_draws_viable": all(r["physically_viable"] for r in rows) if rows else None,
         "confidence": confidence,
         "confidence_reasons": conf_reasons,
         "recalc_recommended": bool(recalc),

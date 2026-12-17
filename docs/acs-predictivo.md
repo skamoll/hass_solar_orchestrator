@@ -58,3 +58,11 @@ Antes de integrar quedan estas correcciones y pruebas de regresión.
 - Sin patrones, marcar riesgo desconocido y evitar presentar viabilidad afirmativa por lista vacía. Revisar la confianza cuando la calibración es insuficiente.
 - La suite dio 374 pruebas correctas y dos fallidas. El simulador del 25 de octubre omite la hora repetida al avanzar en hora local. Repitiendo en UTC se obtuvieron 90 000 s de cobertura. Añadir también marzo. Tras el primer consumo simulado quedaban 39,7 °C, por encima de 38 °C, por lo que la recuperación al objetivo es cero. La preparación para el siguiente consumo exige 39 minutos. Verificar ambas magnitudes por separado.
 - Ruff señala cuatro líneas largas en test_acs_observer.py. Repetir auditoría completa tras corregirlas. No desplegar este borrador.
+
+## Revisión con Claude Code y Opus 5.5 — 0.6.9.dev6
+
+La revisión posterior al borrador rechaza cocientes fuera de rango antes de aprender y anota el motivo en last_cycle. Los tests cubren también la migración repetida y la conservación de calibraciones válidas. La corrección del aprendizaje sí afecta al planificador existente.
+
+La demanda aprendida y la reserva se muestran en observación. No emiten órdenes. Sin patrones se declara el riesgo desconocido y la viabilidad queda sin determinar. Con calibración incompleta se limita la confianza. Los minutos para volver a la temperatura objetivo se distinguen de los necesarios para preparar el consumo siguiente. Los tests de cambio de hora avanzan en UTC para cubrir las 23 y 25 horas reales.
+
+Se repitió la mañana del día 17 con la cadencia de 10 s del coordinador. Los dos episodios principales se estimaron en 28,17 y 45,58 L. Sigue pendiente medir cobertura y rendimiento con días completos antes de usar los patrones para cambiar horarios.

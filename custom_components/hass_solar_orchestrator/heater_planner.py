@@ -51,6 +51,7 @@ REJECT_FLOW_UNKNOWN = "unknown_flow"
 REJECT_DRAW = "draw_during_cycle"
 REJECT_REHEAT = "reheated_before_peak"  # heating resumed while the peak settled
 REJECT_SMALL = "too_small"
+REJECT_OUT_OF_RANGE = "out_of_physical_range"  # kWh/°C outside the capacity bounds
 
 # Calibration status exposed in HeaterLearner.as_dict().
 CALIBRATION_UNCALIBRATED = "uncalibrated"
@@ -156,7 +157,8 @@ class HeaterLearner:
         A capacity sample only counts energy actually observed over a temperature rise
         actually observed: cycles whose power/temperature coverage is below
         ``MIN_CYCLE_COVERAGE``, interrupted by a gap, with unknown flow, with draws or
-        reheated before the peak settled are rejected (see ``last_cycle``).
+        reheated before the peak settled, or with an implausible kWh/°C ratio, are
+        rejected without touching the model (see ``last_cycle``).
         """
         raw_dt = 0.0 if self._last_t is None else (now - self._last_t).total_seconds()
         gap = self._last_t is not None and not 0.0 <= raw_dt <= self.MAX_TICK_S
@@ -290,13 +292,22 @@ class HeaterLearner:
         problem = self._cycle_problem(cyc)
         if problem is None and not (d_t > 3.0 and cyc["kwh"] > 0.1):
             problem = REJECT_SMALL
-        self._record(end, cyc, problem, delta_c=round(d_t, 2))
+        extra: dict[str, Any] = {"delta_c": round(d_t, 2)}
+        if problem is None:
+            ratio = float(cyc["kwh"]) / d_t
+            lo, hi = _BOUNDS["cap_kwh_per_c"]
+            if not lo <= ratio <= hi:
+                # Never learn (nor clamp into) an implausible capacity: keep the model.
+                problem = REJECT_OUT_OF_RANGE
+                extra["cap_kwh_per_c"] = round(ratio, 5)
+        self._record(end, cyc, problem, **extra)
         if problem is None:
             self._push(self.c_samples, cyc["kwh"] / d_t)
             self.model.cap_kwh_per_c = _clamp("cap_kwh_per_c", median(self.c_samples))
             self.cap_source = "learned"
         if (
-            self._cycle_problem(cyc) is None
+            problem != REJECT_OUT_OF_RANGE
+            and self._cycle_problem(cyc) is None
             and cyc.get("clean_end", True)
             and cyc["thermostat"]
             and float(cyc["peak"]) > 30.0

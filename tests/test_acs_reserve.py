@@ -58,6 +58,14 @@ def _plan(
     )
 
 
+def _full_power_min(m: HeaterModel, from_c: float, to_c: float) -> float:
+    """Independent closed form: minutes at full power with standby losses."""
+    rate = m.power_w / 1000 / m.cap_kwh_per_c
+    k = m.ua_w_per_k / (m.cap_kwh_per_c * 1000)
+    t_inf = m.ambient_c + rate / k
+    return math.log((t_inf - from_c) / (t_inf - to_c)) / k * 60
+
+
 def _draw(start_h: float, minutes: float, liters: float, now: datetime = NOW) -> Draw:
     start = now + timedelta(hours=start_h)
     return Draw(start, start + timedelta(minutes=minutes), liters)
@@ -74,10 +82,13 @@ def test_reserve_mixed_vs_inlet_litres_and_json() -> None:
     assert res["mixed_l"] > res["inlet_l"]  # never confuse mixed with inlet litres
     assert res["mixed_l_low"] < res["mixed_l"] < res["mixed_l_high"]
     assert res["ceiling_mixed_l"] == pytest.approx(80 * 10.4 / 22, abs=0.1)
-    assert rep["risk"] == "low"
-    assert rep["next_draw"] is None
-    assert rep["confidence"] == "medium"
+    # Without forecast draws nothing is known about coverage: never "low" / viable.
+    assert rep["risk"] == "unknown"
+    assert rep["next_draw"] is None and rep["draws"] == []
+    assert rep["all_draws_viable"] is None
+    assert rep["confidence"] == "low"
     assert rep["confidence_reasons"] == ["no_demand_forecast"]
+    assert "sin previsión" in rep["summary"]
     assert rep["generated_at"].endswith("+01:00")
     assert rep["recovery"]["to_target_min_full_power"] == 0.0
 
@@ -135,12 +146,31 @@ def test_successive_draws_recovery_time() -> None:
     assert second["deficit_cause"] == CAUSE_RECOVERY
     assert second["full_power_min_needed"] > second["gap_min"]
     assert tight["risk"] == "medium" and tight["all_draws_viable"] is False
+    assert first["prep_next_full_power_min"] > second["gap_min"]
+    assert second["prep_next_full_power_min"] is None  # last draw: nothing to prepare
 
     loose = reserve_report(NOW, 48.0, m, [_draw(1, 5, 25), _draw(3, 5, 25)], plan)
+    first, second = loose["draws"]
     assert all(r["covered"] and r["physically_viable"] for r in loose["draws"])
-    assert loose["draws"][0]["plan_recovered_at"] is not None
-    assert loose["draws"][0]["recovery_full_power_min"] > 0
+    assert first["plan_recovered_at"] is not None
     assert loose["all_draws_viable"] is True
+    # Recovery (back to the 38 °C target) and preparation (up to the start temperature
+    # the next draw requires) are different magnitudes and are checked separately.
+    assert first["temp_after_c"] == pytest.approx(39.7, abs=0.1)
+    assert first["recovery_full_power_min"] == 0.0
+    req = m.inlet_c + (38.0 - m.inlet_c) * math.exp(25 / m.veff_l)
+    assert second["required_start_c"] == pytest.approx(req, abs=0.01)
+    prep = first["prep_next_full_power_min"]
+    assert prep == pytest.approx(_full_power_min(m, first["temp_after_c"], req), abs=0.2)
+    assert prep == pytest.approx(39.0, abs=0.5)
+    assert 0 < prep < second["gap_min"]
+
+    # A draw that leaves the tank below the target does need recovery.
+    deep = reserve_report(NOW, 48.0, m, [_draw(1, 5, 40)], plan)["draws"][0]
+    assert deep["temp_after_c"] < 38.0
+    rec = deep["recovery_full_power_min"]
+    assert rec == pytest.approx(_full_power_min(m, deep["temp_after_c"], 38.0), abs=0.2)
+    assert rec > 0
 
 
 @pytest.mark.parametrize("temp", [None, float("nan"), True, "x", 150.0])

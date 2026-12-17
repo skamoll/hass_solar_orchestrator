@@ -140,6 +140,7 @@ from .engine import (
     manual_20td_period,
 )
 from .heater_planner import (
+    CALIBRATION_OK,
     COMFORT_MARGIN_C,
     ComfortSpec,
     HeaterLearner,
@@ -320,6 +321,37 @@ _ENERGY_FORECAST_DOMAINS = frozenset(
 
 
 _CONDITION_KEYS = frozenset({"condition", "conditions", "if", "while", "until"})
+ACS_CONF_LOW = "low"
+ACS_CONF_REASON_UNCALIBRATED = "heater_not_calibrated"
+
+
+def cap_acs_confidence(payload: Mapping[str, Any], calibration_status: str) -> dict[str, Any]:
+    """Return a copy of the ACS payload with reserve confidence capped to low.
+
+    Applies only when the HeaterLearner is not ``calibrated``. Never mutates the
+    input (cached reports) and is purely observational: no control path reads it.
+    """
+    out = dict(payload)
+    reserve = payload.get("reserve")
+    if calibration_status == CALIBRATION_OK or not isinstance(reserve, Mapping):
+        return out
+    if "confidence" not in reserve:
+        return out
+    rep = dict(reserve)
+    rep["confidence"] = ACS_CONF_LOW
+    prev = rep.get("confidence_reasons")
+    reasons = (
+        [r for r in prev if r != ACS_CONF_REASON_UNCALIBRATED]
+        if isinstance(prev, list)
+        else []
+    )
+    reasons.append(ACS_CONF_REASON_UNCALIBRATED)
+    rep["confidence_reasons"] = reasons
+    rep["heater_calibration_status"] = calibration_status
+    out["reserve"] = rep
+    return out
+
+
 _OBSERVATION_DOMAINS = frozenset({"notify", "persistent_notification", "logbook", "system_log"})
 _TARGET_ID_RE = re.compile(r"(?<![a-z0-9_.])[a-z0-9_]+\.[a-z0-9_]+(?![a-z0-9_.])")
 
@@ -3201,7 +3233,8 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
 
     def _acs_payload(self) -> dict[str, Any]:
         try:
-            return self._acs.payload(dt_util.utcnow(), dt_util.get_default_time_zone())
+            payload = self._acs.payload(dt_util.utcnow(), dt_util.get_default_time_zone())
+            return cap_acs_confidence(payload, self._heater.calibration_status)
         except Exception as err:
             _LOGGER.debug("ACS observer payload failed", exc_info=True)
             return {"mode": "shadow", "error": type(err).__name__}

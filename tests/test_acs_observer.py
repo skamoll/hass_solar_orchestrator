@@ -28,8 +28,13 @@ def no_reserve():
 
 
 def run(obs, start, end, step_s, flow_fn, report_fn=None):
-    """Tick the observer; ``report_fn(t)`` gives the sensor's last_reported (default t)."""
-    t = start
+    """Tick the observer; ``report_fn(t)`` gives the sensor's last_reported (default t).
+
+    Advances in UTC: adding a timedelta to an aware local datetime is wall-clock
+    arithmetic and would skip (October) or revisit (March) DST hours.
+    """
+    t = start.astimezone(UTC)
+    end = end.astimezone(UTC)
     while t <= end:
         rep = report_fn(t) if report_fn else t
         obs.observe(t, flow_fn(rep), rep, MAD)
@@ -170,20 +175,32 @@ def test_gap_while_flowing_taints_day():
     assert date(2026, 12, 15) not in obs.covered_days(local(2026, 12, 16, 1), MAD)
 
 
-def test_dst_day_lengths_and_coverage():
-    assert day_length_s(date(2026, 10, 25), MAD) == 90000
-    assert day_length_s(date(2026, 3, 29), MAD) == 82800
+@pytest.mark.parametrize(
+    ("day", "seconds"),
+    [(date(2026, 10, 25), 90000), (date(2026, 3, 29), 82800)],
+)
+def test_dst_day_lengths_and_coverage(day, seconds):
+    assert day_length_s(day, MAD) == seconds
+    nxt = day + timedelta(days=1)
+    start = local(day.year, day.month, day.day)
+    end = local(nxt.year, nxt.month, nxt.day, 0, 1)
     obs = AcsObserver(reserve_fn_loader=no_reserve)
-    run(obs, local(2026, 10, 25), local(2026, 10, 26, 0, 1), 60, zero)
-    assert obs._coverage[date(2026, 10, 25)] == pytest.approx(90000)
-    assert obs.covered_days(local(2026, 10, 26, 1), MAD) == {date(2026, 10, 25)}
+    run(obs, start, end, 60, zero)
+    assert obs._coverage[day] == pytest.approx(seconds)
+    assert obs.covered_days(local(nxt.year, nxt.month, nxt.day, 1), MAD) == {day}
 
 
 # ------------------------------------------------------------ restart/persistence
 def test_persistence_is_bounded_summary_without_raw_samples():
     obs = AcsObserver(reserve_fn_loader=no_reserve)
     start = local(2026, 12, 16, 7)
-    run(obs, local(2026, 12, 16), start + timedelta(minutes=3), 10, lambda t: 5.0 if t >= start else 0.0)
+    run(
+        obs,
+        local(2026, 12, 16),
+        start + timedelta(minutes=3),
+        10,
+        lambda t: 5.0 if t >= start else 0.0,
+    )
     assert obs.episode_open
     stored = obs.as_dict()
     text = json.dumps(stored, allow_nan=False)
@@ -198,7 +215,9 @@ def test_persistence_is_bounded_summary_without_raw_samples():
 
 
 def test_restart_resuming_during_flow_taints_today():
-    restored = AcsObserver.from_dict(None, local(2026, 12, 17, 7), MAD, reserve_fn_loader=no_reserve)
+    restored = AcsObserver.from_dict(
+        None, local(2026, 12, 17, 7), MAD, reserve_fn_loader=no_reserve
+    )
     t = local(2026, 12, 17, 7)
     restored.observe(t, 7.0, t, MAD)
     assert restored._tainted[date(2026, 12, 17)] == "restart_during_flow"
@@ -270,7 +289,14 @@ def test_predictions_are_cached_between_ticks(monkeypatch):
     assert len(calls) == 1
     obs.refresh(t + timedelta(minutes=16), MAD, temp_c=40.0, model=None, plan=None)
     assert len(calls) == 2
-    run(obs, t + timedelta(minutes=17), t + timedelta(minutes=25), 10, lambda x: 5.0 if x < t + timedelta(minutes=20) else 0.0)
+    stop = t + timedelta(minutes=20)
+    run(
+        obs,
+        t + timedelta(minutes=17),
+        t + timedelta(minutes=25),
+        10,
+        lambda x: 5.0 if x < stop else 0.0,
+    )
     obs.refresh(t + timedelta(minutes=25), MAD, temp_c=40.0, model=None, plan=None)
     assert len(calls) == 3  # new episode invalidates the cache
 
@@ -445,6 +471,9 @@ async def test_coordinator_restores_observer_and_discards_corrupt_state(make_coo
     assert restarted._acs._tainted  # episode open at save → day marked incomplete
 
     corrupt, _ = make_coordinator()
-    corrupt._store.async_load.return_value = {**stored, "acs_observer": {"format": 1, "episodes": 5}}
+    corrupt._store.async_load.return_value = {
+        **stored,
+        "acs_observer": {"format": 1, "episodes": 5},
+    }
     await corrupt.async_load_state()
     assert corrupt._acs.episodes == ()
