@@ -23,6 +23,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.loader import async_get_integration
 from homeassistant.util import dt as dt_util
 
+from . import acs_arbitration
 from .acs_observer import AcsObserver
 from .const import (
     BATTERY_SOC_SCALES,
@@ -352,6 +353,31 @@ def cap_acs_confidence(payload: Mapping[str, Any], calibration_status: str) -> d
     return out
 
 
+_RELIABLE_CONFIDENCE = ("medium", "high")
+_DEFAULT_FLOW_ENTITY = "sensor.galeria_galeria_sensor_termo_galeria_caudal_instantaneo"
+
+
+def _arbitration_unavailable(reason: str) -> dict[str, Any]:
+    """Safe advisory placeholder: never offers a takeover."""
+    return {
+        "observational": True,
+        "recommendation": "observe",
+        "reason": reason,
+        "takeover_allowed": False,
+        "forecast_reliable": False,
+    }
+
+
+def reliable_reserve(acs: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """Reserve report usable for arbitration, or ``None`` without a reliable forecast."""
+    reserve = acs.get("reserve")
+    if acs.get("error") or not acs.get("predictions") or not isinstance(reserve, Mapping):
+        return None
+    if reserve.get("status") != "ok":
+        return None
+    return reserve if reserve.get("confidence") in _RELIABLE_CONFIDENCE else None
+
+
 _OBSERVATION_DOMAINS = frozenset({"notify", "persistent_notification", "logbook", "system_log"})
 _TARGET_ID_RE = re.compile(r"(?<![a-z0-9_.])[a-z0-9_]+\.[a-z0-9_]+(?![a-z0-9_.])")
 
@@ -457,6 +483,8 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
         self._heater = HeaterLearner()
         # Passive hot-water observer (shadow only): never feeds actuators.
         self._acs = AcsObserver()
+        # Observational relay arbitration (volatile, never persisted nor acted upon).
+        self._acs_arbitration: dict[str, Any] = _arbitration_unavailable("not_computed")
         self.heater_plan: HeaterPlan | None = None
         self._schedule_specs: tuple[ComfortSpec, ...] = ()
         self._schedule_raw: dict[str, Any] = {}
@@ -1758,6 +1786,8 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
         except Exception:
             # Shadow observer: its failures never touch orders, relays or the plan.
             _LOGGER.exception("ACS observer failed; control loop unaffected")
+
+        self._update_acs_arbitration(snapshot, plan)
 
         ev_pause_alert_ids = frozenset(
             a.alert_id
@@ -3231,10 +3261,53 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
             plan=self.heater_plan,
         )
 
+    def _acs_observer_payload(self) -> dict[str, Any]:
+        payload = self._acs.payload(dt_util.utcnow(), dt_util.get_default_time_zone())
+        return cap_acs_confidence(payload, self._heater.calibration_status)
+
+    def _sensor_ts(self, conf_key: str, default: str | None = None) -> datetime | None:
+        """Real ``last_reported`` instant of a numeric sensor; ``None`` if unusable."""
+        data = {**self.entry.data, **self.entry.options}
+        value, ts = self._read_float_with_ts(data.get(conf_key) or default)
+        return ts if value is not None and isinstance(ts, datetime) else None
+
+    def _compute_acs_arbitration(
+        self, snapshot: EnergySnapshot, plan: DispatchPlan
+    ) -> dict[str, Any]:
+        reserve = reliable_reserve(self._acs_observer_payload())
+        inp = acs_arbitration.from_runtime(
+            snapshot,
+            self.runtime_state,
+            self.config,
+            reserve,
+            temp_at=self._sensor_ts(CONF_HEATER_TEMP_ENTITY),
+            flow_at=self._sensor_ts(CONF_HEATER_FLOW_ENTITY, _DEFAULT_FLOW_ENTITY),
+            plan=plan,
+        )
+        out = acs_arbitration.recommend(inp).as_dict()
+        out["forecast_reliable"] = reserve is not None
+        if reserve is None:
+            out["takeover_allowed"] = False  # never offer takeover without a forecast
+            if out.get("recommendation") == "take":
+                out.update(recommendation="observe", reason="forecast_unreliable")
+        return out
+
+    def _update_acs_arbitration(self, snapshot: EnergySnapshot, plan: DispatchPlan) -> None:
+        """Observational only: never touches plan, orders, ownership or persistence."""
+        try:
+            self._acs_arbitration = self._compute_acs_arbitration(snapshot, plan)
+        except Exception as err:
+            _LOGGER.debug("ACS arbitration failed; control loop unaffected", exc_info=True)
+            self._acs_arbitration = {
+                **_arbitration_unavailable("error"),
+                "error": type(err).__name__,
+            }
+
     def _acs_payload(self) -> dict[str, Any]:
         try:
-            payload = self._acs.payload(dt_util.utcnow(), dt_util.get_default_time_zone())
-            return cap_acs_confidence(payload, self._heater.calibration_status)
+            payload = self._acs_observer_payload()
+            payload["arbitration"] = dict(self._acs_arbitration)
+            return payload
         except Exception as err:
             _LOGGER.debug("ACS observer payload failed", exc_info=True)
             return {"mode": "shadow", "error": type(err).__name__}
