@@ -447,7 +447,7 @@ class HeaterLearner:
                         log=False,
                     )
         source = raw.get("cap_source")
-        if source in ("learned", "stored", "configured", "default"):
+        if source in ("learned", "stored", "configured", "default", "history"):
             self.cap_source = source
 
     def _note_discard(

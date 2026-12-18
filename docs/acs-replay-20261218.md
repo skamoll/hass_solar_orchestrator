@@ -39,3 +39,11 @@ En 23 mañanas de 06:00 a 09:00, la previsión realizada a las 06:00 tuvo un err
 ## Decisión
 
 Mantener la gestión predictiva en observación. El 97,83 % simulado queda por debajo del 98 % propuesto. Comprobar con nuevos días el horizonte de una hora, la temperatura al inicio y durante extracciones sucesivas, la cobertura de ciclos completos y los cambios de propiedad del relé. No hay evidencia suficiente para ceder el interruptor a la nueva estrategia.
+
+## dev8 · Referencia histórica y evaluación de días nuevos
+
+En un entorno de análisis con las filas del contrato de acs_history, build_prior(rows, entry_id) genera un perfil JSON sin lecturas ni horarios individuales. El perfil es opcional, local y específico de la entrada de Home Assistant. Guardar únicamente el resultado validado en `/config/acs_prior_<entry_id>.json` con permisos restringidos y reiniciar la integración. Conservar una copia del perfil anterior si existe. Para retirarlo, mover el archivo fuera de esa ruta y volver a cargar la integración. El perfil se valida al cargar y durante la ejecución. El plazo de vigencia es de 35 días desde el último día incluido. No hay renovación automática.
+
+Solo se transfieren capacidad y pérdidas cuando el equipo carece de calibración propia válida. Se mantiene la confianza baja. No se transfieren el modelo de dos zonas, sus litros efectivos, el umbral del termostato ni órdenes. El perfil de 30 días hasta el 17 de diciembre produjo 0,09988 kWh/°C y 2,5961 W/K con 104 y 117 muestras de ajuste respectivamente. La validación del modelo de un nodo sobre 216 intervalos de una hora obtuvo 1,4655 °C de error absoluto medio.
+
+Para comparar estrategias, replay admite window_h de 1 o 3. evaluate_holdout separa el día nuevo, puntúa horas completas y distingue objetivos transcurridos y pendientes. La primera evaluación del 18 de diciembre, de 00:00 a 03:00, no contenía ninguna ventana de confort. Los resultados de la madrugada no validan por sí mismos las duchas. La simulación de una hora anticipa 58,9 L entre las 06:30 y las 08:00, con necesidad teórica de 50,8 °C y límite simulado de 48,4 °C. Mantener el control predictivo en observación.

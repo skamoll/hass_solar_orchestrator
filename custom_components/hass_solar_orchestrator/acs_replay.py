@@ -12,6 +12,9 @@ strictly before the decision time:
 
 Both simulated strategies replay the real draws with a 1.03 kW element and the
 thermostat. The thermal model is opaque: it is only passed back to ``predict``.
+
+``evaluate_holdout(history, observed)`` scores a new partial day the same way, over its
+complete elapsed hours only, and compares the fitted model with the fixed live reference.
 """
 
 from __future__ import annotations
@@ -111,6 +114,7 @@ class _Ctx:
     thermostat: float
     heater: HeaterModel
     specs: tuple[ComfortSpec, ...] = DEFAULT_SPECS
+    window_h: int = WINDOW_H
 
     def before(self, now: datetime) -> list[Row]:
         return self.rows[: bisect_left(self.stamps, now.astimezone(UTC))]
@@ -277,7 +281,7 @@ def _candidate_specs(
     for (h, m), floor in sorted(_day_windows(ctx.specs, d, ctx.comfort).items()):
         at = _midnight(d).replace(hour=h, minute=m)
         start = _utc_add(at, timedelta(minutes=-LEAD_MIN))
-        end = _utc_add(at, timedelta(hours=WINDOW_H))
+        end = _utc_add(at, timedelta(hours=ctx.window_h))
         draws = [
             _num(s.get("reserve_liters")) or 0.0 for s in slots if start <= s["t"] < end
         ]
@@ -488,6 +492,19 @@ def _evaluate_day(
     if problem:
         return {**out, "plan": None, "candidate": None, "sim_skipped": problem}
     habits = forecast(history, now, holidays=holidays, vacations=vacations)
+    sims, reserve = _run_strategies(ctx, model, d, history, habits, rows)
+    out.update(sims)
+    out["candidate"]["reserve"] = reserve
+    out["habits_days"] = habits.get("days")
+    return out
+
+
+def _run_strategies(
+    ctx: _Ctx, model: Any, d: date, history: Sequence[Row], habits: Mapping[str, Any],
+    rows: Sequence[Row],
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Simulate plan and candidate over ``rows`` with inputs derived from ``history`` only."""
+    now = _midnight(d)
     slots = list(habits.get("slots") or [])
     surplus = _surplus(history, now)
     base = list(ctx.specs)  # the planner filters by weekday over today and tomorrow
@@ -498,13 +515,13 @@ def _evaluate_day(
         "plan": lambda t, temp: _plan(ctx, t, temp, base, demand, surplus),
         "candidate": lambda t, temp: _plan(ctx, t, temp, cand_specs, cand_demand, surplus),
     }
+    targets = _day_windows(ctx.specs, d, ctx.comfort)
     temp0 = _num(rows[0]["temp"])
+    out = {}
     for name, make in strategies.items():
         temps, energy = _simulate(ctx, model, rows, temp0, _controller(make))
         out[name] = _metrics(rows, temps, energy, ctx.comfort, real=False, targets=targets)
-    out["candidate"]["reserve"] = reserve
-    out["habits_days"] = habits.get("days")
-    return out
+    return out, reserve
 
 
 # ---------------------------------------------------------------------------- summary
@@ -569,6 +586,43 @@ def _default(module: str, name: str) -> Any:
     return getattr(importlib.import_module(f".{module}", __package__), name)
 
 
+def _resolve(fit: Any, predict: Any, forecast: Any) -> tuple[Any, Any, Any]:
+    return (
+        fit or _default("acs_thermal", "fit_thermal"),
+        predict or _default("acs_thermal", "predict_temp"),
+        forecast or _default("acs_habits", "forecast_habits"),
+    )
+
+
+def _parse_specs(comfort_times: str | Sequence[str] | None) -> tuple[ComfortSpec, ...]:
+    specs = DEFAULT_SPECS if comfort_times is None else parse_comfort_times(comfort_times)
+    if not specs:
+        raise ValueError(f"comfort_times sin franjas válidas: {comfort_times!r}")
+    return tuple(specs)
+
+
+def _make_ctx(
+    ordered: list[Row], predict: Predict, comfort_c: float, thermostat_c: float | None,
+    specs: tuple[ComfortSpec, ...], window_h: int,
+) -> _Ctx:
+    if isinstance(window_h, bool) or window_h not in (1, 3):
+        raise ValueError(f"window_h debe ser 1 o 3: {window_h!r}")
+    thermostat = HeaterModel().max_c if thermostat_c is None else thermostat_c
+    price_t, price_v = _price_series(ordered)
+    return _Ctx(
+        rows=ordered,
+        stamps=[r["t"].astimezone(UTC) for r in ordered],
+        price_t=price_t,
+        price_v=price_v,
+        predict=predict,
+        comfort=comfort_c,
+        thermostat=thermostat,
+        heater=HeaterModel(power_w=POWER_KW * 1000, max_c=thermostat),
+        specs=specs,
+        window_h=int(window_h),
+    )
+
+
 def replay(
     rows: Sequence[Row],
     *,
@@ -581,32 +635,19 @@ def replay(
     predict: Predict | None = None,
     forecast: Callable[..., Any] | None = None,
     comfort_times: str | Sequence[str] | None = None,
+    window_h: int = WINDOW_H,
 ) -> dict[str, Any]:
     """Chronological day-by-day evaluation; JSON-serialisable result.
 
     ``comfort_times`` uses :func:`parse_comfort_times` syntax (``"07:00, SD 14:00,
-    LX 19:00@45"``); ``None`` keeps the daily 07:00 and 20:00 windows.
+    LX 19:00@45"``); ``None`` keeps the daily 07:00 and 20:00 windows. ``window_h``
+    (1 or 3) is how many hours after each window the candidate reserve covers.
     """
-    fit = fit or _default("acs_thermal", "fit_thermal")
-    predict = predict or _default("acs_thermal", "predict_temp")
-    forecast = forecast or _default("acs_habits", "forecast_habits")
-    specs = DEFAULT_SPECS if comfort_times is None else parse_comfort_times(comfort_times)
-    if not specs:
-        raise ValueError(f"comfort_times sin franjas válidas: {comfort_times!r}")
+    fit, predict, forecast = _resolve(fit, predict, forecast)
+    specs = _parse_specs(comfort_times)
     ordered = sorted(rows, key=lambda r: r["t"].astimezone(UTC))  # DST-safe order
-    thermostat = HeaterModel().max_c if thermostat_c is None else thermostat_c
-    price_t, price_v = _price_series(ordered)
-    ctx = _Ctx(
-        rows=ordered,
-        stamps=[r["t"].astimezone(UTC) for r in ordered],
-        price_t=price_t,
-        price_v=price_v,
-        predict=predict,
-        comfort=comfort_c,
-        thermostat=thermostat,
-        heater=HeaterModel(power_w=POWER_KW * 1000, max_c=thermostat),
-        specs=specs,
-    )
+    ctx = _make_ctx(ordered, predict, comfort_c, thermostat_c, specs, window_h)
+    thermostat = ctx.thermostat
     groups = _group(ordered)
     dates = sorted(groups)
     evaluated, skipped = [], []
@@ -621,7 +662,7 @@ def replay(
             "train_days": train_days, "comfort_c": comfort_c, "thermostat_c": thermostat,
             "power_kw": POWER_KW, "windows": [f"{h:02d}:{m:02d}" for h, m in WINDOWS],
             "comfort_times": ", ".join(str(s) for s in specs),
-            "lead_min": LEAD_MIN, "window_h": WINDOW_H, "replan_min": REPLAN_STEPS * 5,
+            "lead_min": LEAD_MIN, "window_h": ctx.window_h, "replan_min": REPLAN_STEPS * 5,
         },
         "coverage": {
             **_coverage(ordered),
@@ -634,4 +675,200 @@ def replay(
         "summary": {n: _aggregate(evaluated, n) for n in ("real", "plan", "candidate")},
         "days": evaluated,
         "limits": list(LIMITS),
+    }
+
+
+# ---------------------------------------------------------------------------- holdout
+
+REFERENCE_MODEL = {"params": {  # live HeaterModel defaults, pinned
+    "cap_kwh_per_c": 0.104, "ua_w_per_k": 2.56, "veff_l": 80.0, "dead_l": 0.0,
+    "max_c": 48.4, "ambient_c": 23.0, "inlet_c": 16.0,
+}}
+HOLDOUT_LIMITS = (
+    "Solo cuenta el tramo contiguo desde las 00:00 con litros conocidos, recortado a horas"
+    " completas en UTC (DST: 23 o 25 h); real, plan y candidato usan las mismas filas.",
+    "Modelo, hábitos, excedente y demanda se calculan solo con la historia previa a las"
+    " 00:00; las filas observadas solo aportan consumos reales y precio ya conocido.",
+    "Las reservas son previsiones del candidato y no entran en las métricas.",
+    "MAE 60 min: cadenas de 12 intervalos contiguos con litros y kWh observados en horas"
+    " completas, también tras un hueco (alcance mayor que el de real/plan/candidato).",
+)
+
+
+def _valid_rows(rows: Sequence[Any] | None) -> tuple[list[Row], int]:
+    """Rows with an aware datetime ``t``, deduplicated by UTC stamp; count of rejected."""
+    seen: dict[datetime, Row] = {}
+    rejected = 0
+    for r in rows or ():
+        t = r.get("t") if isinstance(r, Mapping) else None
+        if not isinstance(t, datetime) or t.utcoffset() is None or t.astimezone(UTC) in seen:
+            rejected += 1
+            continue
+        seen[t.astimezone(UTC)] = r
+    return [seen[k] for k in sorted(seen)], rejected
+
+
+def _elapsed(d: date, rows: Sequence[Row]) -> tuple[list[Row], str | None]:
+    """Contiguous prefix from local midnight with known liters, cut to complete hours."""
+    start = _midnight(d).astimezone(UTC)
+    span: list[Row] = []
+    reason = None
+    for k, r in enumerate(rows):
+        if r["t"].astimezone(UTC) != start + k * STEP:
+            reason = f"hueco antes de {_local(r['t']).isoformat()}"
+            break
+        if _num(r.get("liters")) is None:
+            reason = f"litros desconocidos en {_local(r['t']).isoformat()}"
+            break
+        span.append(r)
+    whole = len(span) // REPLAN_STEPS * REPLAN_STEPS
+    if reason is None and whole < len(span):
+        reason = "hora en curso incompleta"
+    return span[:whole], reason
+
+
+def _holdout_mae(models: Mapping[str, Any], predict: Predict, rows: Sequence[Row]) -> dict:
+    """60-min chained MAE of each model over the same contiguous observed chains."""
+    errs: dict[str, list[float]] = {name: [] for name in models}
+    span = STEP * (CHAIN_STEPS - 1)
+    for i in range(len(rows) - CHAIN_STEPS + 1):
+        chain = rows[i : i + CHAIN_STEPS]
+        if chain[-1]["t"].astimezone(UTC) - chain[0]["t"].astimezone(UTC) != span:
+            continue
+        for name, model in models.items():
+            err = _chain_error(model, predict, chain, CHAIN_STEPS)
+            if err is not None:
+                errs[name].append(err)
+    out: dict[str, Any] = {
+        name: {"mae_c": _r(sum(e) / len(e) if e else None), "n": len(e)}
+        for name, e in errs.items()
+    }
+    m, ref = out["model"]["mae_c"], out["reference"]["mae_c"]
+    out["delta_c"] = None if m is None or ref is None else _r(m - ref)
+    return {f"{CHAIN_STEPS * 5}min": out}
+
+
+def _whole_hours(rows: Sequence[Row]) -> list[Row]:
+    """Rows before the last finished UTC hour (gaps allowed; the current hour excluded)."""
+    if not rows:
+        return []
+    end = (rows[-1]["t"].astimezone(UTC) + STEP).replace(minute=0, second=0, microsecond=0)
+    return [r for r in rows if r["t"].astimezone(UTC) < end]
+
+
+def _with_hits(m: Mapping[str, Any]) -> dict[str, Any]:
+    hits = [w for w in m["windows"].values() if w is not None]
+    rate = _r(sum(hits) / len(hits)) if hits else None
+    return {**m, "windows_known": len(hits), "window_hit_rate": rate}
+
+
+def _split_reserve(
+    d: date, reserve: Sequence[Mapping[str, Any]], until: datetime
+) -> dict[str, list[Any]]:
+    out: dict[str, list[Any]] = {"elapsed": [], "pending": []}
+    for item in reserve:
+        h, m = (int(x) for x in item["window"].split(":"))
+        at = _midnight(d).replace(hour=h, minute=m).astimezone(UTC)
+        out["elapsed" if at < until else "pending"].append(dict(item))
+    return out
+
+
+def _holdout_sims(
+    ctx: _Ctx, model: Any, d: date, hist: Sequence[Row], habits: Mapping[str, Any],
+    span: Sequence[Row],
+) -> dict[str, Any]:
+    targets = _day_windows(ctx.specs, d, ctx.comfort)
+    temps = [_num(r.get("temp")) for r in span]
+    kwh = [_num(r.get("kwh")) for r in span]
+    real = _metrics(span, temps, kwh, ctx.comfort, real=True, targets=targets)
+    out: dict[str, Any] = {"real": _with_hits(real), "plan": None, "candidate": None}
+    problem = _sim_problem(span)
+    out["sim_skipped"] = problem
+    if problem is None:
+        sims, _ = _run_strategies(ctx, model, d, hist, habits, span)
+        out.update({k: _with_hits(v) for k, v in sims.items()})
+    return out
+
+
+def evaluate_holdout(
+    history: Sequence[Row],
+    observed: Sequence[Row],
+    *,
+    comfort_times: str | Sequence[str] | None,
+    window_h: int = 1,
+    comfort_c: float = 40.0,
+    thermostat_c: float | None = None,
+    holidays: Sequence[Any] = (),
+    vacations: Sequence[Any] = (),
+    fit: Callable[..., Any] | None = None,
+    predict: Predict | None = None,
+    forecast: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Evaluate a new partial day (``observed`` from local midnight) after ``history``.
+
+    Metrics cover only complete elapsed hours; reserves are reported as forecasts.
+    JSON-serialisable; no control output.
+    """
+    fit, predict, forecast = _resolve(fit, predict, forecast)
+    specs = _parse_specs(comfort_times)
+    obs, rej_obs = _valid_rows(observed)
+    hist, rej_hist = _valid_rows(history)
+    params = {
+        "comfort_c": comfort_c, "window_h": window_h, "lead_min": LEAD_MIN,
+        "comfort_times": ", ".join(str(s) for s in specs),
+        "reference": dict(REFERENCE_MODEL["params"]),
+    }
+    inputs = {"history_rows": len(hist), "observed_rows": len(obs),
+              "rejected": {"history": rej_hist, "observed": rej_obs}}
+    if not obs:
+        _make_ctx([], predict, comfort_c, thermostat_c, specs, window_h)  # validates params
+        return _holdout_empty(params, inputs)
+    d = _local(obs[-1]["t"]).date()  # the new day is the latest one observed
+    midnight = _midnight(d).astimezone(UTC)
+    day = [r for r in obs if _local(r["t"]).date() == d]
+    inputs["history_dropped"] = sum(r["t"].astimezone(UTC) >= midnight for r in hist)
+    inputs["other_day_rows"] = len(obs) - len(day)
+    hist = [r for r in hist if r["t"].astimezone(UTC) < midnight]
+    inputs["history_rows"] = len(hist)
+    ctx = _make_ctx(hist + day, predict, comfort_c, thermostat_c, specs, window_h)
+    params["thermostat_c"] = ctx.thermostat
+    return _holdout_day(ctx, d, hist, day, fit, forecast, holidays, vacations) | {
+        "params": params, "input": inputs, "limits": list(HOLDOUT_LIMITS),
+    }
+
+
+def _holdout_day(
+    ctx: _Ctx, d: date, hist: list[Row], day: list[Row], fit: Callable[..., Any],
+    forecast: Callable[..., Any], holidays: Sequence[Any], vacations: Sequence[Any],
+) -> dict[str, Any]:
+    now = _midnight(d)
+    span, reason = _elapsed(d, day)
+    until = now.astimezone(UTC) + STEP * len(span)
+    model = fit(hist)
+    habits = forecast(hist, now, holidays=holidays, vacations=vacations)
+    out: dict[str, Any] = {
+        "date": d.isoformat(),
+        "elapsed": {"hours": len(span) // REPLAN_STEPS, "rows": len(span),
+                    "until": _local(until).isoformat(), "cut_reason": reason},
+        "thermal": _holdout_mae(
+            {"model": model, "reference": REFERENCE_MODEL}, ctx.predict, _whole_hours(day)
+        ),
+    }
+    if span:
+        out.update(_holdout_sims(ctx, model, d, hist, habits, span))
+    else:
+        out.update(real=None, plan=None, candidate=None, sim_skipped="sin horas completas")
+    _, reserve = _candidate_specs(ctx, model, d, list(habits.get("slots") or []))
+    out["forecast"] = {"reserve": _split_reserve(d, reserve, until),
+                       "habits_days": habits.get("days")}
+    return out
+
+
+def _holdout_empty(params: dict[str, Any], inputs: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "date": None, "params": params, "input": inputs,
+        "elapsed": {"hours": 0, "rows": 0, "until": None, "cut_reason": "sin filas observadas"},
+        "thermal": None, "real": None, "plan": None, "candidate": None,
+        "sim_skipped": "sin filas observadas", "forecast": None,
+        "limits": list(HOLDOUT_LIMITS),
     }

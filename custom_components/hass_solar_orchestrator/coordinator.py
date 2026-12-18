@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
+import json
 import logging
 import math
 import re
@@ -12,6 +14,7 @@ from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
@@ -315,6 +318,61 @@ def _parse_dt(raw: Any) -> datetime | None:
         return None
 
 
+_PRIOR_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_PRIOR_MAX_BYTES = 256 * 1024
+_PRIOR_RECHECK = timedelta(minutes=1)
+_PRIOR_KEYS = ("source", "cap_kwh_per_c", "ua_w_per_k", "days", "mae_c", "through")
+
+
+def _read_prior_file(config_dir: str, entry_id: str) -> tuple[str, Any]:
+    """Executor job: read ``<config>/acs_prior_<entry_id>.json`` safely (status, raw)."""
+    if not isinstance(entry_id, str) or not _PRIOR_ID_RE.fullmatch(entry_id):
+        return "unsafe_path", None
+    base = Path(config_dir).resolve()
+    path = (base / f"acs_prior_{entry_id}.json").resolve()
+    if path.parent != base:
+        return "unsafe_path", None
+    if not path.is_file():
+        return "absent", None
+    if path.stat().st_size > _PRIOR_MAX_BYTES:
+        return "too_large", None
+    with path.open("rb") as fh:
+        data = fh.read(_PRIOR_MAX_BYTES + 1)
+    if len(data) > _PRIOR_MAX_BYTES:
+        return "too_large", None
+    try:
+        raw = json.loads(data.decode("utf-8"))
+    except ValueError:  # includes UnicodeDecodeError and JSONDecodeError
+        return "invalid", None
+    return ("loaded", raw) if isinstance(raw, dict) else ("invalid", None)
+
+
+def _learner_ref(learner: HeaterLearner) -> tuple[float, float, str, tuple[float, ...]]:
+    model = learner.model
+    return (model.cap_kwh_per_c, model.ua_w_per_k, learner.cap_source, tuple(learner.k_samples))
+
+
+def _restore_ref(learner: HeaterLearner, ref: tuple, *, cap: bool = True) -> None:
+    if cap:
+        learner.model.cap_kwh_per_c, learner.cap_source = ref[0], ref[2]
+    learner.model.ua_w_per_k = ref[1]
+    learner.k_samples = list(ref[3])
+
+
+def _revert_learner(learner: HeaterLearner, undo: tuple[tuple, tuple]) -> None:
+    """Undo the prior unless the capacity was genuinely re-learned since applying it.
+
+    UA samples are k·C with the live capacity, so while the prior capacity is in use they
+    are derived from it and go with it (same rule as the learner's own sanitising).
+    """
+    before, after = undo
+    model = learner.model
+    if math.isclose(model.cap_kwh_per_c, after[0]) and learner.cap_source == after[2]:
+        _restore_ref(learner, before)
+    elif math.isclose(model.ua_w_per_k, after[1]) and tuple(learner.k_samples) == after[3]:
+        _restore_ref(learner, before, cap=False)
+
+
 _HEATER_TEMP_MAX_AGE = timedelta(minutes=30)
 _ENERGY_FORECAST_DOMAINS = frozenset(
     {"forecast_solar", "solcast_solar", "open_meteo_solar_forecast"}
@@ -485,6 +543,8 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
         self._acs = AcsObserver()
         # Observational relay arbitration (volatile, never persisted nor acted upon).
         self._acs_arbitration: dict[str, Any] = _arbitration_unavailable("not_computed")
+        # Optional historical prior (local file): low-confidence reference values only.
+        self._reset_prior("not_loaded")
         self.heater_plan: HeaterPlan | None = None
         self._schedule_specs: tuple[ComfortSpec, ...] = ()
         self._schedule_raw: dict[str, Any] = {}
@@ -653,6 +713,7 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
         if not isinstance(raw, dict) or not raw:
             self.runtime_state.started_at = dt_util.utcnow()
             self._sync_contracted_power_issue()
+            await self._async_load_acs_prior()
             return
         if "mode" in raw:
             with contextlib.suppress(ValueError):
@@ -832,8 +893,95 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
         self._sungrow_state = SungrowProtectionState.from_dict(
             raw.get("sungrow_protection"), now, _parse_dt
         )
+        await self._async_load_acs_prior()  # after the learner restore
         self._sync_contracted_power_issue()
         self._record_blackbox("startup", "Integración iniciada en periodo BOOT_GRACE")
+
+    # ------------------------------------------------------------ historical prior
+    def _reset_prior(self, status: str) -> None:
+        self._prior: dict[str, Any] | None = None
+        self._prior_raw: dict[str, Any] | None = None
+        self._prior_undo: tuple[tuple, tuple] | None = None
+        self._prior_checked_at: datetime | None = None
+        self._prior_status = status
+
+    async def _async_load_acs_prior(self) -> None:
+        """Load the optional local prior; never raises nor touches actuators."""
+        self._reset_prior("absent")
+        try:
+            from . import acs_prior
+        except ImportError:
+            self._prior_status = "unavailable"
+            return
+        try:
+            status, raw = await self.hass.async_add_executor_job(
+                _read_prior_file, self.hass.config.config_dir, self.entry.entry_id
+            )
+            if raw is None:
+                self._prior_status = status
+                return
+            self._activate_prior(acs_prior, raw, dt_util.now())
+        except Exception:
+            _LOGGER.debug("ACS historical prior not loaded", exc_info=True)
+            self._reset_prior("error")
+
+    def _activate_prior(self, mod: Any, raw: dict[str, Any], now: datetime) -> None:
+        prior = mod.validate_prior(raw, self.entry.entry_id, now)
+        if not isinstance(prior, dict):
+            self._prior_status = "rejected"
+            return
+        before = _learner_ref(self._heater)
+        try:
+            applied = mod.apply_prior(self._heater, prior) is True
+        except Exception:
+            _restore_ref(self._heater, before)
+            raise
+        after = _learner_ref(self._heater)
+        self._prior, self._prior_raw, self._prior_checked_at = prior, raw, now
+        self._prior_undo = (before, after) if applied and after != before else None
+        self._prior_status = "active" if self._prior_undo else "not_applied"
+
+    def _check_prior(self, now: datetime) -> None:
+        """Revalidate expiry (no file IO, throttled); drop the prior once stale."""
+        if self._prior is None:
+            return
+        last = self._prior_checked_at
+        if last is not None and timedelta(0) <= now - last < _PRIOR_RECHECK:
+            return
+        self._prior_checked_at = now
+        try:
+            from . import acs_prior
+
+            valid = acs_prior.validate_prior(self._prior_raw, self.entry.entry_id, now)
+        except Exception:
+            _LOGGER.debug("ACS historical prior revalidation failed", exc_info=True)
+            valid = None
+        if isinstance(valid, dict):
+            return
+        if self._prior_undo:
+            _revert_learner(self._heater, self._prior_undo)
+        self._reset_prior("expired")
+
+    def _persisted_learner(self) -> dict[str, Any]:
+        """Learner state without prior reference values (they never reach the Store)."""
+        if not self._prior_undo:
+            return self._heater.as_dict()
+        learner = copy.deepcopy(self._heater)
+        _revert_learner(learner, self._prior_undo)
+        return learner.as_dict()
+
+    def _prior_payload(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "status": self._prior_status,
+            "applied": self._prior_undo is not None,
+        }
+        if self._prior is not None:
+            for key in _PRIOR_KEYS:
+                value = self._prior.get(key)
+                if isinstance(value, float) and not math.isfinite(value):
+                    value = None
+                out[key] = value
+        return out
 
     def _sync_contracted_power_issue(self) -> None:
         """Ask for the real contracted power while the placeholder default is in use."""
@@ -868,7 +1016,7 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
             "heater_comfort_times": self.config.heater_comfort_times,
             "heater_comfort_temp_c": self.config.heater_comfort_temp_c,
             "heater_comfort_schedule": self.config.heater_comfort_schedule,
-            "heater_learner": self._heater.as_dict(),
+            "heater_learner": self._persisted_learner(),
             "heater_comfort_owned": self.runtime_state.heater_comfort_owned,
             "pool_daily_max_minutes": self.config.pool_daily_max_minutes,
             "pool_season_enabled": self.config.pool_season_enabled,
@@ -2804,6 +2952,7 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
             return value
 
         heater_ts = snapshot.heater_power_sample_time
+        self._check_prior(local_now)
         self._heater.observe(
             local_now,
             snapshot.heater_temp_c if self._heater_temp_fresh(now) else None,
@@ -3324,6 +3473,7 @@ class SolarOrchestratorCoordinator(DataUpdateCoordinator[DispatchPlan]):
             "plan": self.heater_plan.as_dict() if self.heater_plan else None,
             "learner": self._heater.as_dict(),
             "acs": self._acs_payload(),
+            "historical_prior": self._prior_payload(),
         }
 
     def get_hourly_plan_payload(self) -> dict[str, Any]:
