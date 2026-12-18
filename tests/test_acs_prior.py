@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from custom_components.hass_solar_orchestrator.acs_prior import (
+    _complete_run,
     _slots,
     apply_prior,
     build_prior,
@@ -18,7 +19,12 @@ from custom_components.hass_solar_orchestrator.acs_prior import (
     restore_learner,
     validate_prior,
 )
-from custom_components.hass_solar_orchestrator.acs_thermal import AMBIENT_C, INLET_C, predict_temp
+from custom_components.hass_solar_orchestrator.acs_thermal import (
+    AMBIENT_C,
+    INLET_C,
+    _clean,
+    predict_temp,
+)
 from custom_components.hass_solar_orchestrator.heater_planner import (
     CALIBRATION_UNCALIBRATED,
     HeaterLearner,
@@ -98,6 +104,21 @@ def test_build_prior_fits_last_30_days_including_dst(built: dict, october: list)
 def test_spring_dst_day_counts_as_complete() -> None:
     prior = build_prior(_rows(date(2026, 3, 23), 10), ENTRY)
     assert prior["status"] == "ok" and prior["days"] == 10 and prior["through"] == "2026-04-01"
+
+
+def test_autumn_dst_day_needs_300_slot_coverage(october: list[dict]) -> None:
+    def hole(t: datetime) -> bool:  # 20 filas: 280/300 < 95 % (con 288 pasaría)
+        early = t.hour == 4 or (t.hour == 5 and t.minute < 40)
+        return t.date() == date(2026, 10, 25) and early
+
+    prior = build_prior([r for r in october if not hole(r["t"])], ENTRY)
+    assert prior["reason"] == "insufficient_days" and prior["days"] == 6
+
+
+def test_unaligned_timestamps_still_count() -> None:
+    rows = [{**r, "t": r["t"] + timedelta(seconds=7)} for r in _rows(date(2026, 10, 1), 2)]
+    assert _complete_run(_clean(rows)) == [date(2026, 10, 1), date(2026, 10, 2)]
+    assert build_prior(iter(_rows(date(2026, 10, 1), 8)), ENTRY)["status"] == "ok"
 
 
 def test_partial_last_day_is_excluded() -> None:

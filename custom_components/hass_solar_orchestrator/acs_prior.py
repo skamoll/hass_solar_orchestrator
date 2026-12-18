@@ -53,6 +53,7 @@ _ENTRY_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 def build_prior(rows: list[dict] | None, entry_id: str) -> dict:
     """Prior JSON (status ok|rejected) a partir de filas; sin reloj interno."""
     base = {"version": VERSION, "entry_id": str(entry_id), "source": SOURCE}
+    rows = list(rows or ())
     days = _complete_run(_clean(rows))
     if len(days) < MIN_DAYS:
         return {**base, "status": "rejected", "reason": "insufficient_days", "days": len(days)}
@@ -75,13 +76,11 @@ def _slots(day: date) -> int:
     return (end - start) // STEP
 
 
-def _aligned(t: datetime) -> bool:
-    return t.second == 0 and t.microsecond == 0 and t.minute % 5 == 0
-
-
 def _complete_run(steps: list[dict]) -> list[date]:
     """Último tramo de días locales completos consecutivos (máx. MAX_DAYS)."""
-    counts = Counter(s["t"].astimezone(MADRID).date() for s in steps if _aligned(s["t"]))
+    size = int(STEP.total_seconds())
+    buckets = {int(s["t"].timestamp()) // size for s in steps}  # robusto a desfases
+    counts = Counter(datetime.fromtimestamp(b * size, MADRID).date() for b in buckets)
     run: list[date] = []
     for day in sorted(d for d, n in counts.items() if n >= DAY_COVERAGE * _slots(d)):
         if run and day - run[-1] != timedelta(days=1):
