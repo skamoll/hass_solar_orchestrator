@@ -1,0 +1,216 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Configurar Orquestador de Excedentes Solares",
+        "description": "Asocia las entidades locales del inversor, respaldo en nube, cargador, vehículo y cargas auxiliares. Arranca de forma segura en modo Observación (sin actuar).",
+        "data": {
+          "solar_power_entity": "Sensor de potencia solar FV (local)",
+          "load_power_entity": "Sensor de consumo de la casa (local)",
+          "grid_power_entity": "Sensor de potencia de red (+ importa / - exporta, local)",
+          "grid_meter_power_entity": "Medidor de red directo (+ compra, opcional, solo para el límite de red)",
+          "battery_power_entity": "Sensor de potencia de batería (- carga / + descarga)",
+          "battery_soc_entity": "Sensor de SoC de batería de casa (%)",
+          "cloud_pv_power_entity": "Respaldo nube: potencia FV (opcional)",
+          "cloud_grid_power_entity": "Respaldo nube: potencia de red (opcional)",
+          "cloud_battery_power_entity": "Respaldo nube: potencia de batería (opcional)",
+          "cloud_battery_soc_entity": "Respaldo nube: SoC de batería (opcional)",
+          "ev_connected_entity": "Sensor binario de coche enchufado",
+          "ev_charging_entity": "Sensor binario de coche cargando",
+          "ev_power_entity": "Sensor de potencia de carga del coche",
+          "ev_current_entity": "Sensor de intensidad actual del coche (A)",
+          "ev_min_current_entity": "Entidad number de intensidad mínima del cargador (A)",
+          "ev_max_current_entity": "Entidad number de intensidad máxima del cargador (opcional, A): acota la carga al presupuesto solar",
+          "ev_mode_entity": "Sensor del modo FV del cargador",
+          "ev_pause_switch_entity": "Interruptor de pausa de sesión VE (opcional, on = pausado, ej. switch.trydan_pausar_sesion)",
+          "ev_soc_entity": "Sensor de SoC del vehículo (%)",
+          "ev_mode_service": "Servicio de cambio de modo FV (ej. rest_command.trydan_modo_fv)",
+          "heater_switch_entity": "Interruptor del termo eléctrico",
+          "heater_temp_entity": "Sensor de temperatura del termo (°C)",
+          "heater_power_entity": "Sensor de potencia medida del termo (W)",
+          "pool_switch_entity": "Interruptor de la depuradora",
+          "pool_power_entity": "Sensor de potencia medida de la depuradora (W)",
+          "tariff_price_entity": "Precio de compra actual (EUR/kWh)",
+          "solar_hourly_forecast_entities": "Sensores de previsión solar horaria (Solcast, Open-Meteo…: hoy + mañana)",
+          "solar_forecast_entity": "Previsión solar de mañana (kWh)",
+          "heater_flow_entity": "Caudal de agua caliente (L/min)",
+          "heater_daily_water_entity": "Consumo diario de agua caliente (L)",
+          "ev_tracker_entity": "Ubicación del vehículo",
+          "weather_entity": "Previsión meteorológica diaria",
+          "climate_entity": "Climatización interior"
+        }
+      },
+      "reconfigure": {
+        "title": "Reconfigurar Orquestador de Excedentes Solares",
+        "description": "Actualiza las entidades mapeadas sin perder historial ni consignas.",
+        "data": {
+          "solar_power_entity": "Sensor de potencia solar FV (local)",
+          "load_power_entity": "Sensor de consumo de la casa (local)",
+          "grid_power_entity": "Sensor de potencia de red (+ importa / - exporta, local)",
+          "grid_meter_power_entity": "Medidor de red directo (+ compra, opcional, solo para el límite de red)",
+          "battery_power_entity": "Sensor de potencia de batería (- carga / + descarga)",
+          "battery_soc_entity": "Sensor de SoC de batería de casa (%)",
+          "cloud_pv_power_entity": "Respaldo nube: potencia FV (opcional)",
+          "cloud_grid_power_entity": "Respaldo nube: potencia de red (opcional)",
+          "cloud_battery_power_entity": "Respaldo nube: potencia de batería (opcional)",
+          "cloud_battery_soc_entity": "Respaldo nube: SoC de batería (opcional)",
+          "ev_connected_entity": "Sensor binario de coche enchufado",
+          "ev_charging_entity": "Sensor binario de coche cargando",
+          "ev_power_entity": "Sensor de potencia de carga del coche",
+          "ev_current_entity": "Sensor de intensidad actual del coche (A)",
+          "ev_min_current_entity": "Entidad number de intensidad mínima del cargador (A)",
+          "ev_max_current_entity": "Entidad number de intensidad máxima del cargador (opcional, A): acota la carga al presupuesto solar",
+          "ev_mode_entity": "Sensor del modo FV del cargador",
+          "ev_pause_switch_entity": "Interruptor de pausa de sesión VE (opcional, on = pausado, ej. switch.trydan_pausar_sesion)",
+          "ev_soc_entity": "Sensor de SoC del vehículo (%)",
+          "ev_mode_service": "Servicio de cambio de modo FV (ej. rest_command.trydan_modo_fv)",
+          "heater_switch_entity": "Interruptor del termo eléctrico",
+          "heater_temp_entity": "Sensor de temperatura del termo (°C)",
+          "heater_power_entity": "Sensor de potencia medida del termo (W)",
+          "pool_switch_entity": "Interruptor de la depuradora",
+          "pool_power_entity": "Sensor de potencia medida de la depuradora (W)",
+          "tariff_price_entity": "Precio de compra actual (EUR/kWh)",
+          "solar_hourly_forecast_entities": "Sensores de previsión solar horaria (Solcast, Open-Meteo…: hoy + mañana)",
+          "solar_forecast_entity": "Previsión solar de mañana (kWh)",
+          "heater_flow_entity": "Caudal de agua caliente (L/min)",
+          "heater_daily_water_entity": "Consumo diario de agua caliente (L)",
+          "ev_tracker_entity": "Ubicación del vehículo",
+          "weather_entity": "Previsión meteorológica diaria",
+          "climate_entity": "Climatización interior"
+        }
+      }
+    },
+    "abort": {
+      "reconfigure_successful": "Reconfiguración completada"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Opciones del Orquestador de Excedentes Solares",
+        "data": {
+          "eval_interval_seconds": "Intervalo de evaluación (segundos)",
+          "stale_timeout_seconds": "Timeout de telemetría local (segundos)",
+          "heater_start_export_w": "Umbral de vertido para arrancar termo (W)",
+          "pool_start_export_w": "Umbral de vertido para arrancar depuradora (W)",
+          "import_shed_threshold_w": "Umbral de importación para reducir carga VE (W)",
+          "pool_season_enabled": "Limitar depuradora por temporada",
+          "pool_season_start": "Inicio de temporada (MM-DD)",
+          "pool_season_end": "Fin de temporada (MM-DD)",
+          "ev_grid_assist_enabled": "Activar apoyo de red VE",
+          "ev_grid_assist_max_fraction": "Fracción máxima de apoyo de red sobre mínimo VE (0–0,5)",
+          "ev_grid_assist_tau_seconds": "Constante temporal EWMA excedente VE (segundos)",
+          "ev_grid_assist_stop_after_seconds": "Parar apoyo VE tras media baja (segundos)",
+          "ev_grid_assist_session_wh": "Límite de energía apoyo VE por sesión (Wh, 0 = sin límite)",
+          "ev_grid_assist_block_p1": "Bloquear apoyo de red VE en periodo P1",
+          "ev_battery_kwh": "Capacidad de la batería del VE",
+          "ev_grid_assist_max_price_eur": "Precio máximo de tarifa para apoyo VE (EUR/kWh, 0 = sin límite)",
+          "ev_grid_assist_falling_w_per_min": "Umbral de caída de producción solar (W/min, 0 = desactivado)",
+          "ev_grid_assist_sunset_guard_minutes": "Margen de seguridad antes del ocaso (minutos)",
+          "ev_grid_assist_max_starts_per_hour": "Máximo arranques VE por hora antes de subir margen",
+          "ev_battery_soc_floor": "Reserva mínima de batería para VE (%)",
+          "battery_soc_scale": "Escala de SoC de batería (sin conversión implícita)",
+          "ev_max_current_entity": "Entidad number de intensidad máxima del cargador (opcional, A): acota la carga al presupuesto solar",
+          "ev_pause_switch_entity": "Interruptor de pausa de sesión VE (opcional, on = pausado, ej. switch.trydan_pausar_sesion)",
+          "alert_notify_entity": "Avisos de reserva de batería (entidad notify, opcional)"
+        }
+      }
+    },
+    "error": {
+      "invalid_month_day": "Usa el formato MM-DD con una fecha válida (p. ej. 05-01).",
+      "invalid_number": "Introduce un número válido.",
+      "out_of_range": "El valor está fuera del rango permitido."
+    }
+  },
+  "selector": {
+    "battery_soc_scale": {
+      "options": {
+        "configured": "Escala del sensor configurado (sin confirmar)",
+        "usable": "SOC útil (relativo a reserva del inversor)",
+        "battery": "SOC total de batería (BMS)"
+      }
+    }
+  },
+  "issues": {
+    "control_downgraded": {
+      "title": "El control automático se ha desactivado",
+      "description": "El orquestador ha dejado de controlar «{load}» y ahora solo lo observa. Causa: {detail}. Corrige la causa y vuelve a ponerlo en activo desde el panel."
+    },
+    "degraded_telemetry": {
+      "title": "Telemetría local del inversor no disponible",
+      "description": "El orquestador ha pasado a modo DEGRADED porque la telemetría Modbus local lleva más de 2 minutos sin actualizarse. Se bloquean subidas y arranques auxiliares y el cargador se ha dejado en Modo 3 seguro."
+    },
+    "contracted_power_unconfirmed": {
+      "title": "Indica tu potencia contratada",
+      "description": "El orquestador usa la potencia contratada provisional de {default_w} W. Con ella limita la importación de red y protege el ICP, así que un valor erróneo puede dejar que las cargas sobrepasen el suministro o desaprovechar potencia. Indica tu potencia contratada real en los ajustes del panel del orquestador."
+    }
+  },
+  "entity": {
+    "sensor": {
+      "decision_summary": { "name": "Resumen de decisión" },
+      "usable_surplus": { "name": "Excedente solar utilizable" },
+      "ev_budget": { "name": "Presupuesto potencia VE" },
+      "recommended_ev_amps": { "name": "Intensidad VE recomendada" },
+      "ev_grid_assist_power": { "name": "Apoyo de red VE" },
+      "ev_grid_assist_energy_today": { "name": "Energía de red VE hoy" },
+      "ev_hourly_plan": { "name": "Plan horario VE (sombra)" },
+      "ev_plan_grid_energy": { "name": "Energía de red prevista VE" },
+      "heater_comfort_plan": { "name": "Plan de agua caliente" },
+      "heater_next_comfort_temp": { "name": "Agua caliente en la próxima ducha" },
+      "ev_solar_fraction_today": { "name": "Fracción solar carga VE hoy" },
+      "pool_minutes_today": { "name": "Tiempo depuradora hoy" },
+      "telemetry_source": { "name": "Fuente de telemetría" },
+      "sungrow_protection": { "name": "Estado protección Sungrow" },
+      "ev_wait_reason": { "name": "Motivo de espera VE" },
+      "traffic_light": { "name": "Semáforo global" },
+      "icp_headroom": { "name": "Margen ICP disponible" },
+      "estimated_savings_today": { "name": "Ahorro estimado hoy" },
+      "grid_import_cost_today": { "name": "Coste consumo red hoy" },
+      "grid_export_revenue_today": { "name": "Ingresos vertido hoy" },
+      "net_cost_today": { "name": "Coste neto hoy" }
+    },
+    "binary_sensor": {
+      "degraded": { "name": "Telemetría degradada" },
+      "heater_solar_owned": { "name": "Termo controlado por solar" },
+      "pool_solar_owned": { "name": "Depuradora controlada por solar" },
+      "sungrow_emergency": { "name": "Emergencia o carga de red en batería" }
+    },
+    "select": {
+      "operating_mode": {
+        "name": "Modo de operación",
+        "state": {
+          "observing": "Observación (sin actuar)",
+          "auto_solar": "Auto Solar (Trydan autónomo + auxiliares)",
+          "auto_ev_modulated": "Auto VE Modulado (control total HA)",
+          "force_ev": "Forzar carga VE",
+          "house_priority": "Prioridad batería casa",
+          "paused": "Pausado",
+          "manual_total": "Manual total (pausa completa)"
+        }
+      },
+      "battery_soc_scale": {
+        "name": "Escala de SoC de batería",
+        "state": {
+          "configured": "Escala del sensor configurado",
+          "usable": "SOC útil (relativo)",
+          "battery": "SOC total de batería (BMS)"
+        }
+      }
+    },
+    "number": {
+      "house_soc_floor": { "name": "Suelo SoC batería casa" },
+      "ev_battery_soc_floor": { "name": "Reserva mínima de batería para VE" },
+      "ev_target_soc": { "name": "SoC objetivo vehículo" },
+      "ev_max_amps": { "name": "Intensidad máxima VE" },
+      "heater_target_temp": { "name": "Temperatura objetivo termo" },
+      "pool_daily_max_minutes": { "name": "Límite diario depuradora" },
+      "battery_slack_w": { "name": "Amortiguación transitoria batería" }
+    },
+    "switch": {
+      "heater_enabled": { "name": "Gestionar termo eléctrico" },
+      "pool_enabled": { "name": "Gestionar depuradora" },
+      "ev_night_charge": { "name": "Cargar el coche con red por la noche" },
+      "pool_manual_blocked_today": { "name": "Bloquear depuradora hoy" }
+    }
+  }
+}

@@ -1,0 +1,50 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify tag matches manifest version
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+
+          with open("custom_components/hass_solar_orchestrator/manifest.json", encoding="utf-8") as fh:
+              manifest = json.load(fh)
+          expected = f"v{manifest['version']}"
+          actual = os.environ["GITHUB_REF_NAME"]
+          if actual != expected:
+              print(f"Tag {actual} does not match manifest version {expected}", file=sys.stderr)
+              sys.exit(1)
+          PY
+
+      - name: Package HACS zip
+        run: |
+          cd custom_components/hass_solar_orchestrator
+          zip -r ../../hass_solar_orchestrator.zip . -x "*/__pycache__/*" "*.pyc"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: ${{ github.ref_name }}
+          body: Release ${{ github.ref_name }}
+          generate_release_notes: false
+          files: hass_solar_orchestrator.zip

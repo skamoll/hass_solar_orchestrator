@@ -1,0 +1,293 @@
+set_mode:
+  name: Set operating mode
+  description: Switch orchestrator operating mode (observing, active modes, or manual_total with auto-expiry back to observing).
+  fields:
+    config_entry_id:
+      name: Integration instance
+      description: Required when multiple instances are loaded.
+      selector:
+        config_entry:
+          integration: hass_solar_orchestrator
+    mode:
+      name: Mode
+      required: true
+      selector:
+        select:
+          options:
+            - observing
+            - auto_solar
+            - auto_ev_modulated
+            - force_ev
+            - house_priority
+            - paused
+            - manual_total
+    duration_minutes:
+      name: Duration (minutes)
+      required: false
+      selector:
+        number:
+          min: 1
+          max: 1440
+          unit_of_measurement: min
+
+apply_profile:
+  name: Apply or preview profile
+  description: Preview impact or apply a 1-touch energy profile.
+  fields:
+    config_entry_id:
+      name: Integration instance
+      description: Required when multiple instances are loaded.
+      selector:
+        config_entry:
+          integration: hass_solar_orchestrator
+    profile:
+      name: Profile
+      required: true
+      selector:
+        select:
+          options:
+            - saving
+            - comfort
+            - fast_charge
+            - vacation
+    vacation_until:
+      name: Vacation end date
+      required: false
+      selector:
+        text:
+    preview_only:
+      name: Preview only
+      required: false
+      default: false
+      selector:
+        boolean:
+
+set_priorities:
+  name: Set load priorities
+  description: Reorder orchestrable loads keeping house locked at #1.
+  fields:
+    config_entry_id:
+      name: Integration instance
+      description: Required when multiple instances are loaded.
+      selector:
+        config_entry:
+          integration: hass_solar_orchestrator
+    priority_order:
+      name: Priority order
+      required: true
+      selector:
+        object:
+    protected_loads:
+      name: Protected loads
+      required: false
+      selector:
+        object:
+    blocked_loads:
+      name: Blocked loads
+      required: false
+      selector:
+        object:
+
+set_ev_commitment:
+  name: Set EV departure commitment
+  description: Configure target SoC, departure time, and the optional night charge from the grid (00:00-08:00).
+  fields:
+    config_entry_id:
+      name: Integration instance
+      description: Required when multiple instances are loaded.
+      selector:
+        config_entry:
+          integration: hass_solar_orchestrator
+    target_soc:
+      name: Target SoC
+      required: true
+      selector:
+        number:
+          min: 20
+          max: 100
+          unit_of_measurement: "%"
+    target_time_hhmm:
+      name: Departure time (HH:MM)
+      required: true
+      selector:
+        text:
+    allow_grid_topup:
+      name: Charge from the grid at night if needed
+      required: true
+      selector:
+        boolean:
+    grid_deadline_hhmm:
+      name: Earliest night charge start (HH:MM)
+      required: true
+      selector:
+        text:
+
+override_load:
+  name: Override load or boost EV
+  description: Apply an expiring 1-touch override to a load or trigger EV Charge Now.
+  fields:
+    config_entry_id:
+      name: Integration instance
+      description: Required when multiple instances are loaded.
+      selector:
+        config_entry:
+          integration: hass_solar_orchestrator
+    load_id:
+      name: Load ID
+      required: true
+      selector:
+        select:
+          options:
+            - ev
+            - heater
+            - pool
+    action:
+      name: Action
+      required: true
+      selector:
+        select:
+          options:
+            - "on"
+            - "off"
+            - auto
+            - charge_now
+    target_soc:
+      name: EV session target (%)
+      description: Optional for EV charge_now. Requires fresh vehicle telemetry and a pause switch.
+      selector:
+        number:
+          min: 20
+          max: 100
+          step: 1
+    duration_minutes:
+      name: Duration (minutes)
+      required: false
+      default: 60
+      selector:
+        number:
+          min: 5
+          max: 1440
+          unit_of_measurement: min
+
+save_settings:
+  name: Save settings
+  description: Save tariff, contracted power, ICP margin, or advanced orchestrator settings.
+  fields:
+    config_entry_id:
+      name: Integration instance
+      description: Required when multiple instances are loaded.
+      selector:
+        config_entry:
+          integration: hass_solar_orchestrator
+    data:
+      name: Settings object
+      required: true
+      selector:
+        object:
+
+restore_defaults:
+  name: Restore recommended defaults
+  description: Restore recommended safe values for a configuration section. The contracted power is kept.
+  fields:
+    config_entry_id:
+      name: Integration instance
+      description: Required when multiple instances are loaded.
+      selector:
+        config_entry:
+          integration: hass_solar_orchestrator
+    section:
+      name: Section
+      required: false
+      default: all
+      selector:
+        select:
+          options:
+            - all
+            - safety
+            - loads
+
+clear_quarantine:
+  name: Clear load quarantine
+  description: Re-enable a load after inspecting its W-return discrepancy.
+  fields:
+    config_entry_id:
+      name: Integration instance
+      description: Required when multiple instances are loaded.
+      selector:
+        config_entry:
+          integration: hass_solar_orchestrator
+    load_id:
+      name: Load ID
+      required: true
+      selector:
+        select:
+          options:
+            - ev
+            - heater
+            - pool
+
+set_load_mode:
+  name: Set granular load mode
+  description: Switch a single load between observing and active (blocked if HA automation conflict exists).
+  fields:
+    config_entry_id:
+      name: Integration instance
+      description: Required when multiple instances are loaded.
+      selector:
+        config_entry:
+          integration: hass_solar_orchestrator
+    load_id:
+      name: Load ID
+      required: true
+      selector:
+        select:
+          options:
+            - pool
+            - heater
+            - ev
+    mode:
+      name: Mode
+      required: true
+      selector:
+        select:
+          options:
+            - observing
+            - active
+
+extra_shower_today:
+  name: Extra shower today
+  description: Boost hot water priority until local midnight.
+  fields:
+    config_entry_id:
+      name: Integration instance
+      description: Required when multiple instances are loaded.
+      selector:
+        config_entry:
+          integration: hass_solar_orchestrator
+
+mute_ev_nag_today:
+  name: Mute BYD unplugged alert today
+  description: Silence the unplugged EV solar surplus reminder until local midnight.
+  fields:
+    config_entry_id:
+      name: Integration instance
+      description: Required when multiple instances are loaded.
+      selector:
+        config_entry:
+          integration: hass_solar_orchestrator
+
+set_sungrow_protection:
+  name: Set Sungrow SH6.0RS protection (opt-in)
+  description: Enable or disable persistent opt-in Min-SoC (19%) protection for a verified Sungrow SH6.0RS + sungrow_sh6rs Modbus setup.
+  fields:
+    config_entry_id:
+      name: Integration instance
+      description: Required when multiple instances are loaded.
+      selector:
+        config_entry:
+          integration: hass_solar_orchestrator
+    enabled:
+      name: Enable Sungrow protection
+      required: true
+      selector:
+        boolean:

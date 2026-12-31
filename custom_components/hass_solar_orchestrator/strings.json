@@ -1,0 +1,216 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Configure Solar Excess Orchestrator",
+        "description": "Map your local inverter, cloud fallback, EV charger, vehicle, and auxiliary load entities. Starts safely in Observing (dry-run) mode.",
+        "data": {
+          "solar_power_entity": "Solar PV power sensor (local)",
+          "load_power_entity": "House load power sensor (local)",
+          "grid_power_entity": "Grid power sensor (+ import / - export, local)",
+          "grid_meter_power_entity": "Direct grid meter sensor (+ import, optional, only for the import limit)",
+          "battery_power_entity": "House battery power sensor (- charge / + discharge)",
+          "battery_soc_entity": "House battery SoC sensor (%)",
+          "cloud_pv_power_entity": "Cloud fallback PV power sensor (optional)",
+          "cloud_grid_power_entity": "Cloud fallback grid power sensor (optional)",
+          "cloud_battery_power_entity": "Cloud fallback battery power sensor (optional)",
+          "cloud_battery_soc_entity": "Cloud fallback battery SoC sensor (optional)",
+          "ev_connected_entity": "EV charger connected binary sensor",
+          "ev_charging_entity": "EV charging binary sensor",
+          "ev_power_entity": "EV charging power sensor",
+          "ev_current_entity": "EV charging current sensor (A)",
+          "ev_min_current_entity": "EV minimum current number entity (A)",
+          "ev_max_current_entity": "EV maximum current number entity (optional, A): caps charging to the solar budget",
+          "ev_mode_entity": "EV solar mode sensor",
+          "ev_pause_switch_entity": "EV session pause switch (optional, on = paused, e.g. switch.trydan_pausar_sesion)",
+          "ev_soc_entity": "Vehicle SoC sensor (%)",
+          "ev_mode_service": "EV mode service (e.g. rest_command.trydan_modo_fv)",
+          "heater_switch_entity": "Water heater switch entity",
+          "heater_temp_entity": "Water heater temperature sensor (°C)",
+          "heater_power_entity": "Water heater measured power sensor (W)",
+          "pool_switch_entity": "Pool pump switch entity",
+          "pool_power_entity": "Pool pump measured power sensor (W)",
+          "tariff_price_entity": "Current import price (EUR/kWh)",
+          "solar_hourly_forecast_entities": "Hourly solar forecast sensors (Solcast, Open-Meteo…: today + tomorrow)",
+          "solar_forecast_entity": "Tomorrow’s solar forecast (kWh)",
+          "heater_flow_entity": "Hot water flow (L/min)",
+          "heater_daily_water_entity": "Daily hot water consumption (L)",
+          "ev_tracker_entity": "Vehicle location",
+          "weather_entity": "Daily weather forecast",
+          "climate_entity": "Indoor climate unit"
+        }
+      },
+      "reconfigure": {
+        "title": "Reconfigure Solar Excess Orchestrator",
+        "description": "Update mapped entities without losing orchestrator history or setpoints.",
+        "data": {
+          "solar_power_entity": "Solar PV power sensor (local)",
+          "load_power_entity": "House load power sensor (local)",
+          "grid_power_entity": "Grid power sensor (+ import / - export, local)",
+          "grid_meter_power_entity": "Direct grid meter sensor (+ import, optional, only for the import limit)",
+          "battery_power_entity": "House battery power sensor (- charge / + discharge)",
+          "battery_soc_entity": "House battery SoC sensor (%)",
+          "cloud_pv_power_entity": "Cloud fallback PV power sensor (optional)",
+          "cloud_grid_power_entity": "Cloud fallback grid power sensor (optional)",
+          "cloud_battery_power_entity": "Cloud fallback battery power sensor (optional)",
+          "cloud_battery_soc_entity": "Cloud fallback battery SoC sensor (optional)",
+          "ev_connected_entity": "EV charger connected binary sensor",
+          "ev_charging_entity": "EV charging binary sensor",
+          "ev_power_entity": "EV charging power sensor",
+          "ev_current_entity": "EV charging current sensor (A)",
+          "ev_min_current_entity": "EV minimum current number entity (A)",
+          "ev_max_current_entity": "EV maximum current number entity (optional, A): caps charging to the solar budget",
+          "ev_mode_entity": "EV solar mode sensor",
+          "ev_pause_switch_entity": "EV session pause switch (optional, on = paused, e.g. switch.trydan_pausar_sesion)",
+          "ev_soc_entity": "Vehicle SoC sensor (%)",
+          "ev_mode_service": "EV mode service (e.g. rest_command.trydan_modo_fv)",
+          "heater_switch_entity": "Water heater switch entity",
+          "heater_temp_entity": "Water heater temperature sensor (°C)",
+          "heater_power_entity": "Water heater measured power sensor (W)",
+          "pool_switch_entity": "Pool pump switch entity",
+          "pool_power_entity": "Pool pump measured power sensor (W)",
+          "tariff_price_entity": "Current import price (EUR/kWh)",
+          "solar_hourly_forecast_entities": "Hourly solar forecast sensors (Solcast, Open-Meteo…: today + tomorrow)",
+          "solar_forecast_entity": "Tomorrow’s solar forecast (kWh)",
+          "heater_flow_entity": "Hot water flow (L/min)",
+          "heater_daily_water_entity": "Daily hot water consumption (L)",
+          "ev_tracker_entity": "Vehicle location",
+          "weather_entity": "Daily weather forecast",
+          "climate_entity": "Indoor climate unit"
+        }
+      }
+    },
+    "abort": {
+      "reconfigure_successful": "Reconfiguration successful"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Solar Excess Orchestrator Options",
+        "data": {
+          "eval_interval_seconds": "Evaluation interval (seconds)",
+          "stale_timeout_seconds": "Local telemetry stale timeout (seconds)",
+          "heater_start_export_w": "Water heater start export threshold (W)",
+          "pool_start_export_w": "Pool pump start export threshold (W)",
+          "import_shed_threshold_w": "EV safety reduction grid import threshold (W)",
+          "pool_season_enabled": "Enable pool season limit",
+          "pool_season_start": "Pool season start (MM-DD)",
+          "pool_season_end": "Pool season end (MM-DD)",
+          "ev_grid_assist_enabled": "Enable EV grid assist (Apoyo de red)",
+          "ev_grid_assist_max_fraction": "Max grid assist fraction of EV minimum power (0–0.5)",
+          "ev_grid_assist_tau_seconds": "EV surplus EWMA time constant (seconds)",
+          "ev_grid_assist_stop_after_seconds": "Stop EV assist after low average (seconds)",
+          "ev_grid_assist_session_wh": "EV grid assist session energy limit (Wh, 0 = unlimited)",
+          "ev_grid_assist_block_p1": "Block EV grid assist during P1 peak tariff",
+          "ev_battery_kwh": "EV battery capacity",
+          "ev_grid_assist_max_price_eur": "Max tariff price for EV grid assist (EUR/kWh, 0 = no limit)",
+          "ev_grid_assist_falling_w_per_min": "Falling solar trend threshold (W/min, 0 = off)",
+          "ev_grid_assist_sunset_guard_minutes": "Sunset guard window before sunset (minutes)",
+          "ev_grid_assist_max_starts_per_hour": "Max EV starts per hour before raising start margin",
+          "ev_battery_soc_floor": "EV minimum battery reserve SoC (%)",
+          "battery_soc_scale": "Battery SoC scale (no implicit conversion)",
+          "ev_max_current_entity": "EV maximum current number entity (optional, A): caps charging to the solar budget",
+          "ev_pause_switch_entity": "EV session pause switch (optional, on = paused, e.g. switch.trydan_pausar_sesion)",
+          "alert_notify_entity": "Battery reserve alerts (notify entity, optional)"
+        }
+      }
+    },
+    "error": {
+      "invalid_month_day": "Use MM-DD format with a valid calendar date (e.g. 05-01).",
+      "invalid_number": "Enter a valid number.",
+      "out_of_range": "Value is outside the allowed range."
+    }
+  },
+  "selector": {
+    "battery_soc_scale": {
+      "options": {
+        "configured": "Configured sensor scale (unverified)",
+        "usable": "Usable SoC (relative to inverter reserve)",
+        "battery": "Total battery SoC (BMS)"
+      }
+    }
+  },
+  "issues": {
+    "control_downgraded": {
+      "title": "Automatic control was switched off",
+      "description": "The orchestrator stopped controlling \"{load}\" and only observes it now. Cause: {detail}. Fix the cause and set it back to active in the panel."
+    },
+    "degraded_telemetry": {
+      "title": "Local inverter telemetry unavailable",
+      "description": "Solar Excess Orchestrator entered DEGRADED mode because local Modbus telemetry has been stale or unavailable for over 2 minutes. Step-ups and auxiliary starts are blocked and the EV charger was placed in safe Mode 3."
+    },
+    "contracted_power_unconfirmed": {
+      "title": "Set your contracted power",
+      "description": "Solar Excess Orchestrator is using the placeholder contracted power of {default_w} W. It uses this value to cap grid import and to protect the main breaker (ICP), so a wrong value can let loads overload your supply or waste capacity. Enter your real contracted power in the orchestrator panel settings."
+    }
+  },
+  "entity": {
+    "sensor": {
+      "decision_summary": { "name": "Decision summary" },
+      "usable_surplus": { "name": "Usable solar surplus" },
+      "ev_budget": { "name": "EV power budget" },
+      "recommended_ev_amps": { "name": "Recommended EV current" },
+      "ev_grid_assist_power": { "name": "EV grid assist power" },
+      "ev_grid_assist_energy_today": { "name": "EV grid assist energy today" },
+      "ev_hourly_plan": { "name": "EV hourly plan (shadow)" },
+      "ev_plan_grid_energy": { "name": "EV plan grid energy" },
+      "heater_comfort_plan": { "name": "Hot water comfort plan" },
+      "heater_next_comfort_temp": { "name": "Hot water at next comfort time" },
+      "ev_solar_fraction_today": { "name": "EV solar charge fraction today" },
+      "pool_minutes_today": { "name": "Pool runtime today" },
+      "telemetry_source": { "name": "Telemetry source" },
+      "sungrow_protection": { "name": "Sungrow protection status" },
+      "ev_wait_reason": { "name": "EV wait reason" },
+      "traffic_light": { "name": "Traffic light status" },
+      "icp_headroom": { "name": "ICP headroom" },
+      "estimated_savings_today": { "name": "Estimated savings today" },
+      "grid_import_cost_today": { "name": "Grid import cost today" },
+      "grid_export_revenue_today": { "name": "Grid export revenue today" },
+      "net_cost_today": { "name": "Net energy cost today" }
+    },
+    "binary_sensor": {
+      "degraded": { "name": "Degraded telemetry" },
+      "heater_solar_owned": { "name": "Heater solar controlled" },
+      "pool_solar_owned": { "name": "Pool solar controlled" },
+      "sungrow_emergency": { "name": "Battery emergency or grid charge" }
+    },
+    "select": {
+      "operating_mode": {
+        "name": "Operating mode",
+        "state": {
+          "observing": "Observing (dry-run)",
+          "auto_solar": "Auto Solar (Trydan autonomous + auxiliaries)",
+          "auto_ev_modulated": "Auto EV Modulated (full HA control)",
+          "force_ev": "Force EV charge",
+          "house_priority": "House battery priority",
+          "paused": "Paused",
+          "manual_total": "Manual total (full pause)"
+        }
+      },
+      "battery_soc_scale": {
+        "name": "Battery SoC scale",
+        "state": {
+          "configured": "Configured sensor scale",
+          "usable": "Usable SoC (relative)",
+          "battery": "Total battery SoC (BMS)"
+        }
+      }
+    },
+    "number": {
+      "house_soc_floor": { "name": "House battery SoC floor" },
+      "ev_battery_soc_floor": { "name": "EV minimum battery reserve SoC" },
+      "ev_target_soc": { "name": "Vehicle target SoC" },
+      "ev_max_amps": { "name": "EV max current" },
+      "heater_target_temp": { "name": "Water heater target temperature" },
+      "pool_daily_max_minutes": { "name": "Pool daily max runtime" },
+      "battery_slack_w": { "name": "Battery transient slack" }
+    },
+    "switch": {
+      "heater_enabled": { "name": "Manage water heater" },
+      "pool_enabled": { "name": "Manage pool pump" },
+      "ev_night_charge": { "name": "Charge the car from the grid at night" },
+      "pool_manual_blocked_today": { "name": "Block pool pump today" }
+    }
+  }
+}
