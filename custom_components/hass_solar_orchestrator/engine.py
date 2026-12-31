@@ -2967,13 +2967,18 @@ def evaluate(
             reserve_w = 0.0  # On but not heating: when it does, the curve covers the change.
         if snapshot.heater_on:
             share_comfort = True
-            # Keep the existing comfort controller for timeout handling.
-            comfort_priority = state.heater_comfort_owned and (
-                state.heater_thermostat_idle
-                or (
-                    comfort_since is not None
-                    and (snapshot.now - comfort_since).total_seconds()
-                    >= config.heater_comfort_max_minutes * 60
+            # The comfort controller turns off a finished heater, but it does not watch the car's
+            # current. While a shower holds that turn-off back, the car keeps its own control.
+            comfort_priority = (
+                state.heater_comfort_owned
+                and not shower_veto_active
+                and (
+                    state.heater_thermostat_idle
+                    or (
+                        comfort_since is not None
+                        and (snapshot.now - comfort_since).total_seconds()
+                        >= config.heater_comfort_max_minutes * 60
+                    )
                 )
             )
         elif (
